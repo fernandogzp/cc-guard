@@ -1,0 +1,64 @@
+{
+  "protected_paths": [
+    {
+      "path": "~/data/index",
+      "why": "the live search index"
+    },
+    {
+      "path": "~/data/store.db",
+      "why": "the store every agent reads"
+    },
+    {
+      "path": "~/app/dist",
+      "why": "the build output the running service loads"
+    },
+    {
+      "path": "~/notes",
+      "why": "the shared log directory",
+      "mode": "root"
+    },
+    {
+      "path": "~/notes/log/20[0-9][0-9]-[0-9][0-9].md",
+      "why": "a month of the shared log"
+    },
+    {
+      "path": "~/worktrees/keep-*",
+      "why": "a past session asked to keep these",
+      "decision": "ask"
+    }
+  ],
+  "live_trees": [
+    {
+      "path": "~/app",
+      "why": "the service runs from ~/app/dist and a build wipes it"
+    }
+  ],
+  "live_configs": [
+    {
+      "path": "~/.config/myapp/config.json",
+      "why": "the running service reloads on every edit"
+    }
+  ],
+  "secret_paths": [
+    "~/.config/myapp/secrets"
+  ],
+  "critical_units": {
+    "myapp-gateway": "every agent's requests go through it"
+  },
+  "no_sudo_programs": {
+    "myapp": "as root it writes state the service then cannot read"
+  },
+  "pinned_containers": [
+    "image-pin"
+  ],
+  "job_gate": "heavy",
+  "sandbox_wrappers": [
+    "sandbox-run"
+  ],
+  "exec_tools": [
+    "mcp__shell__exec"
+  ],
+  "lesson_files": [
+    "~/notes/log/*.md"
+  ]
+}
