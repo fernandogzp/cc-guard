@@ -438,8 +438,4 @@ were turned into the config keys above.
 
 ## License
 
-[PolyForm Noncommercial 1.0.0](LICENSE.md). You may use, change and share it for any noncommercial purpose:
-personal use, study, research, and work inside a charity, a school or a public body. Commercial use needs
-my permission first: write to reflejo@reflejo.ai.
-
-Because of that restriction this is source-available software, not open source in the strict sense.
+[Apache License 2.0](LICENSE). Copyright 2026 Fernando Gutiérrez Pardo; see [NOTICE](NOTICE).
