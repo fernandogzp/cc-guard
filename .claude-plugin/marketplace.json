@@ -1,0 +1,15 @@
+{
+  "name": "fernandogzp",
+  "description": "Claude Code plugins by Fernando Gutiérrez Pardo.",
+  "owner": {
+    "name": "Fernando Gutiérrez Pardo",
+    "url": "https://github.com/fernandogzp"
+  },
+  "plugins": [
+    {
+      "name": "cc-guard",
+      "source": "./",
+      "description": "A PreToolUse hook that checks every tool call against tested rules and answers deny, ask or warn before it runs. A wall against agent mistakes, not a sandbox."
+    }
+  ]
+}

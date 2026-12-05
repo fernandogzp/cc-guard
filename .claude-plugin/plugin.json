@@ -1,0 +1,21 @@
+{
+  "name": "cc-guard",
+  "version": "1.0.0",
+  "description": "A PreToolUse hook that checks every tool call against tested rules and answers deny, ask or warn before it runs. A wall against agent mistakes, not a sandbox.",
+  "author": {
+    "name": "Fernando Gutiérrez Pardo",
+    "url": "https://github.com/fernandogzp"
+  },
+  "homepage": "https://github.com/fernandogzp/cc-guard",
+  "repository": "https://github.com/fernandogzp/cc-guard",
+  "license": "Apache-2.0",
+  "keywords": [
+    "hooks",
+    "pretooluse",
+    "guardrails",
+    "safety"
+  ],
+  "network": {
+    "hosts": []
+  }
+}
