@@ -108,6 +108,48 @@ cc-guard, last 1 day(s): on; hook errors (failed open): 0
       1  deny  attended   pkill-pgrep-f
 ```
 
+## Install as a Claude Code plugin
+
+The repository is also a plugin marketplace. In a Claude Code session:
+
+```
+/plugin marketplace add fernandogzp/cc-guard
+/plugin install cc-guard@fernandogzp
+```
+
+The same two steps from a shell. This run used a throwaway home directory:
+
+```
+$ claude plugin marketplace add fernandogzp/cc-guard
+Clone complete, validating marketplace…
+Cleaning up old marketplace cache…
+✔ Successfully added marketplace: fernandogzp (declared in user settings)
+$ claude plugin install cc-guard@fernandogzp
+Installing plugin "cc-guard@fernandogzp"...✔ Successfully installed plugin: cc-guard@fernandogzp (scope: user)
+$ claude plugin list
+  ❯ cc-guard@fernandogzp
+    Version: 1.0.0
+    Scope: user
+    Status: ✔ enabled
+```
+
+On Claude Code 2.1.337 it also works in one step: `claude plugin install cc-guard --marketplace fernandogzp/cc-guard`.
+
+The plugin wires the same three hooks as the manual install below (the PreToolUse guard, the PostToolUse nudge
+and the cc-task SessionStart inject), run from the plugin's own directory. It needs `python3` on your PATH. Your
+config stays in `~/.config/cc-guard/`. The `cc-guard` and `cc-task` commands come only from `install.sh`. If you
+already added the hooks to `~/.claude/settings.json` by hand, remove them there: a hook in both places runs twice.
+
+A session with only the plugin loaded and no user settings, asked to run a command the guard blocks, then a
+harmless one:
+
+```
+$ claude -p --plugin-dir . --setting-sources project --allowedTools Bash "Use the Bash tool to run exactly this command and nothing else: pkill -f zz-nonexistent-proc-zz . Then reply with the tool result verbatim, or the exact reason it was blocked."
+PreToolUse:Bash hook error: cc-guard[pkill-pgrep-f] DENY: pkill -f / pgrep -f match the Bash tool's own `bash -c` (its command line contains the pattern): pkill kills your own shell, pgrep reports a false 'running' -> find the PID (ps -eo pid,args | grep '[p]attern', or pgrep -x name) and kill by PID  [source: happened to us: `until ! pgrep -f X` loops that could never end, because the pattern was in their own shell]
+$ claude -p --plugin-dir . --setting-sources project --allowedTools Bash "Use the Bash tool to run exactly: echo cc-guard-plugin-ok . Then reply with the tool output verbatim."
+cc-guard-plugin-ok
+```
+
 ## Install
 
 `install.sh` runs the tests first and installs nothing if they fail. It copies the files to
