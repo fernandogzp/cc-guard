@@ -35,6 +35,17 @@ A fresh install now protects without any config, and the engine was reviewed twi
 - The Grep tool could search a credentials directory that `grep -r` in Bash could not.
 - Protected paths: globs against globs (`rm ~/notes/log/*.md`), replacement by `cp`/`mv`/`tee`/`dd`, `xargs rm`.
 
+### Known gaps
+
+Found by the reviews and not fixed in this version:
+
+- `job-gate` does not see a test runner started through `uv run` or `python -m`.
+- `secret-in-argv` knows the long flags (`--token`, `--password`…) but not `mysql -pSECRET`, `curl -u user:pw` or a
+  password inside a connection URL.
+- `bash-x-secrets` misses `bash -xc '...'`.
+- Two heredocs with the same delimiter, one of them inside `$(...)`, can be read by the wrong command.
+- Paths inside `docker exec` and `kubectl exec` are judged as if they were on this machine.
+
 ### Changed
 
 - Hooks run through `hook.py` with a 20-second timeout.
