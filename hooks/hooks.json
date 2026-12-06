@@ -6,7 +6,8 @@
         "hooks": [
           {
             "type": "command",
-            "command": "python3 -I -S \"${CLAUDE_PLUGIN_ROOT}/cc_guard.py\" hook"
+            "command": "python3 -I -S \"${CLAUDE_PLUGIN_ROOT}/hook.py\" hook",
+            "timeout": 20
           }
         ]
       }
@@ -17,7 +18,8 @@
         "hooks": [
           {
             "type": "command",
-            "command": "python3 -I -S \"${CLAUDE_PLUGIN_ROOT}/cc_guard.py\" nudge"
+            "command": "python3 -I -S \"${CLAUDE_PLUGIN_ROOT}/hook.py\" nudge",
+            "timeout": 20
           }
         ]
       }
@@ -28,7 +30,8 @@
         "hooks": [
           {
             "type": "command",
-            "command": "python3 -I -S \"${CLAUDE_PLUGIN_ROOT}/cc_task.py\" inject"
+            "command": "python3 -I -S \"${CLAUDE_PLUGIN_ROOT}/cc_task.py\" inject",
+            "timeout": 20
           }
         ]
       }

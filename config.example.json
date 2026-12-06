@@ -60,5 +60,35 @@
   ],
   "lesson_files": [
     "~/notes/log/*.md"
-  ]
+  ],
+  "live_databases": [
+    {
+      "path": "~/data/store.db",
+      "why": "the running service has it open"
+    },
+    {
+      "path": "~/data/agents/*/agent.sqlite",
+      "why": "one per agent, open while the service runs"
+    }
+  ],
+  "backup_globs": [
+    "/etc/myapp/*.conf"
+  ],
+  "default_branches": [
+    "develop"
+  ],
+  "secret_names": [
+    ".env",
+    ".env.*",
+    "*.env",
+    "id_rsa",
+    "id_dsa",
+    "id_ecdsa",
+    "id_ed25519"
+  ],
+  "protect_defaults": true,
+  "protect_transcripts": true,
+  "decisions": {
+    "docker-build-hygiene": "warn"
+  }
 }

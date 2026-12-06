@@ -24,7 +24,7 @@ cd "$SRC"
 
 mkdir -p "$DST"
 if [[ -f "$DST/cc_guard.py" ]]; then rm -rf "$PREV.new"; cp -a "$DST" "$PREV.new"; rm -rf "$PREV"; mv "$PREV.new" "$PREV"; fi
-for f in cc_guard.py rules.py cc_task.py nudge.py; do
+for f in cc_guard.py rules.py cc_task.py nudge.py hook.py; do
   install -m 0644 "$f" "$DST/.$f.tmp.$$"; mv -f "$DST/.$f.tmp.$$" "$DST/$f"
 done
 ver="$(git -C "$SRC" rev-parse --short HEAD 2>/dev/null || echo uncommitted)$(git -C "$SRC" diff --quiet 2>/dev/null || echo +dirty) $(date -u +%FT%TZ)"

@@ -242,7 +242,7 @@ class Hook(Case):
 class Config(Case):
     def test_config_rules_are_silent_without_a_config(self):
         for cmd in ["rm -rf ~/data/index", "sudo systemctl restart myapp-gateway", "pytest -n auto",
-                    "cat ~/.config/myapp/secrets/token.env", "docker system prune -af"]:
+                    "cat ~/.config/myapp/secrets/token.txt", "docker system prune -af"]:
             r, _ = self.box(config=None).hook(bash(cmd))
             self.assertEqual(r.stdout, "", cmd)
             r, _ = self.box().hook(bash(cmd))
@@ -395,3 +395,212 @@ class Replay(Case):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class Parser11(unittest.TestCase):
+    def cmds(self, s, cwd=H):
+        return G.parse(s, cwd)
+
+    def test_heredoc_body_reaches_the_command_that_reads_it(self):
+        c = self.cmds("psql mydb <<'SQL'\nDROP TABLE t;\nSQL\necho done")
+        self.assertEqual([x.name for x in c], ["psql", "echo"])
+        self.assertEqual(c[0].stdin_text(), "DROP TABLE t;")
+        piped = self.cmds("cat <<EOF | psql\nselect 1;\nEOF")
+        self.assertEqual(piped[1].stdin_text(), "select 1;")
+
+    def test_a_shift_is_not_a_heredoc_and_dashed_delimiters_work(self):
+        self.assertEqual([x.name for x in self.cmds("echo $((1<<n))\nrm -rf /tmp/x")], ["echo", "rm"])
+        self.assertEqual([x.name for x in self.cmds("cat > /tmp/x <<END-OF-FILE\nrm -rf ~\nEND-OF-FILE")], ["cat"])
+
+    def test_braces_expand_only_when_unquoted(self):
+        self.assertEqual(self.cmds("rm -rf /tmp/{a,b}")[0].args, ["-rf", "/tmp/a", "/tmp/b"])
+        self.assertEqual(self.cmds("mv /tmp/x{,.old}")[0].args, ["/tmp/x", "/tmp/x.old"])
+        self.assertEqual(self.cmds("echo '{\"a\":1,\"b\":2}'")[0].args, ['{"a":1,"b":2}'])
+        self.assertEqual(self.cmds("echo ${HOME}/x {1..3} {x}")[0].args, [H + "/x", "{1..3}", "{x}"])
+
+    def test_loop_and_exported_variables_reach_the_body(self):
+        self.assertEqual(self.cmds('for d in /tmp/a /tmp/b; do rm -rf "$d"; done')[0].args, ["-rf", "/tmp/a", "/tmp/b"])
+        self.assertEqual(self.cmds("export D=~/x; rm -rf $D")[-1].args, ["-rf", H + "/x"])
+        self.assertEqual(self.cmds("cd /tmp && ls $PWD/x")[0].args, ["/tmp/x"])
+
+    def test_wrappers_with_bundled_and_valued_options(self):
+        self.assertEqual(self.cmds("bash -euo pipefail -c 'rm -rf /tmp/x'")[0].argv, ["rm", "-rf", "/tmp/x"])
+        self.assertEqual(self.cmds("bash -c -- 'ls /tmp'")[0].argv, ["ls", "/tmp"])
+        self.assertEqual(self.cmds("sudo -iu deploy rm -rf /tmp/x")[0].argv, ["rm", "-rf", "/tmp/x"])
+        self.assertEqual(self.cmds("flock /tmp/l -c 'rm -rf /tmp/x'")[0].argv, ["rm", "-rf", "/tmp/x"])
+        self.assertEqual(self.cmds("function f { rm -rf /tmp/x; }")[0].argv, ["rm", "-rf", "/tmp/x"])
+        self.assertEqual([x.name for x in self.cmds("echo 'rm -rf /tmp/x' | bash")], ["echo", "rm", "bash"])
+        self.assertEqual(self.cmds("sudo -E env")[0].argv, ["env"])
+
+    def test_a_long_unquoted_word_is_tokenized_in_linear_time(self):
+        t0 = time.time()
+        G.parse("echo " + "A" * 200000, H)
+        self.assertLess(time.time() - t0, 2.0)
+
+    def test_globs_that_can_name_the_same_path(self):
+        self.assertTrue(G.globs_overlap("/n/log/*.md", "/n/log/20[0-9][0-9]-[0-9][0-9].md"))
+        self.assertTrue(G.globs_overlap("/w/*", "/w/keep-*"))
+        self.assertFalse(G.globs_overlap("/n/log/*.txt", "/n/log/20[0-9][0-9]-[0-9][0-9].md"))
+        self.assertFalse(G.globs_overlap("/w/tmp-*", "/w/keep-*"))
+
+
+class Engine11(Case):
+    def test_a_rule_decision_can_be_changed_or_turned_off_in_the_config(self):
+        r, _ = self.box(config={"decisions": {"force-push": "warn"}}).hook(bash("git push -f"))
+        self.assertIn("additionalContext", out(r)["hookSpecificOutput"])
+        self.assertIn("force-push] WARN", r.stdout)
+        r, _ = self.box(config={"decisions": {"force-push": "off"}}).hook(bash("git push -f"))
+        self.assertEqual(r.stdout, "")
+        r, _ = self.box(config={"decisions": {"crontab-remove": "deny"}}).hook(bash("crontab -r"))
+        self.assertEqual(out(r)["hookSpecificOutput"]["permissionDecision"], "deny")
+        box = self.box(config={"decisions": {"force-push": "sometimes"}})
+        r, _ = box.hook(bash("git push -f"))
+        self.assertEqual(out(r)["hookSpecificOutput"]["permissionDecision"], "deny")      # a bad value changes nothing
+        self.assertIn("decisions['force-push'] must be one of", box.errors())
+
+    def test_a_rule_that_raises_does_not_take_the_other_verdicts_with_it(self):
+        box = self.box(config=None)
+        os.makedirs(os.path.join(box.env["CC_GUARD_CONF"], "rules.d"))
+        spit(os.path.join(box.env["CC_GUARD_CONF"], "rules.d", "boom.py"),
+             "from rules import rule\n\n\n@rule('boom', 'deny', 'w', 'f', 's', block=['zz-boom'], allow=['ls'])\n"
+             "def boom(cmd, ctx):\n    raise RuntimeError('rule bug')\n")
+        r, _ = box.hook(bash("pkill -f my-server"))
+        self.assertEqual(out(r)["hookSpecificOutput"]["permissionDecision"], "deny")
+        self.assertIn("rule boom raised, skipped", box.errors())
+
+    def test_rules_of_your_own_load_from_rules_d_and_a_broken_file_is_reported(self):
+        box = self.box(config=None)
+        d = os.path.join(box.env["CC_GUARD_CONF"], "rules.d")
+        os.makedirs(d)
+        spit(os.path.join(d, "mine.py"),
+             "from rules import rule\n\n\n@rule('no-prod-deploy', 'ask', 'deploys to production', 'use staging', 'ours',\n"
+             "      block=['./deploy.sh prod'], allow=['./deploy.sh staging'])\n"
+             "def no_prod_deploy(cmd, ctx):\n    return cmd.name == 'deploy.sh' and 'prod' in cmd.args\n")
+        spit(os.path.join(d, "broken.py"), "this is not python (\n")
+        r, _ = box.hook(bash("./deploy.sh prod"))
+        self.assertEqual(out(r)["hookSpecificOutput"]["permissionDecision"], "ask")
+        self.assertIn("no-prod-deploy", r.stdout)
+        self.assertIn("rules.d/broken.py: not loaded", box.errors())
+        s = subprocess.run(PY + [os.path.join(HERE, "cc_guard.py"), "status"], capture_output=True, text=True, env=box.env)
+        self.assertIn("rules.d/mine.py: 1 rule(s): no-prod-deploy", s.stdout)
+        self.assertIn("rules.d/broken.py: NOT LOADED", s.stdout)
+        t = subprocess.run(PY + [os.path.join(HERE, "cc_guard.py"), "test"], capture_output=True, text=True, env=box.env)
+        self.assertIn("rules.d/broken.py: not loaded", t.stdout)
+        os.remove(os.path.join(d, "broken.py"))
+        t = subprocess.run(PY + [os.path.join(HERE, "cc_guard.py"), "test"], capture_output=True, text=True, env=box.env)
+        self.assertEqual(t.returncode, 0, t.stdout[-400:])
+
+    def test_git_discard_asks_only_when_there_is_work_to_lose(self):
+        box = self.box(config=None)
+        repo = os.path.join(box.tmp.name, "repo")
+        os.makedirs(repo)
+        g = lambda *a: subprocess.run(["git", "-C", repo, "-c", "user.name=t", "-c", "user.email=t@t", *a],  # noqa: E731
+                                      capture_output=True, text=True, check=True)
+        g("init", "-q")
+        spit(os.path.join(repo, "a.txt"), "one\n")
+        g("add", "a.txt")
+        g("commit", "-q", "-m", "one")
+        r, _ = box.hook(bash("git reset --hard", cwd=repo))
+        self.assertEqual(r.stdout, "")                               # clean tree: nothing to lose
+        spit(os.path.join(repo, "a.txt"), "two\n")
+        r, _ = box.hook(bash("git reset --hard", cwd=repo))
+        self.assertEqual(out(r)["hookSpecificOutput"]["permissionDecision"], "ask")
+        self.assertIn("destroys 1 uncommitted change: a.txt", r.stdout)
+        r, _ = box.hook(bash("git stash && git reset --hard", cwd=repo))
+        self.assertEqual(r.stdout, "")                               # saved first
+        r, _ = box.hook(bash("git checkout -- a.txt", cwd=repo), attended=False)
+        self.assertEqual(out(r)["hookSpecificOutput"]["permissionDecision"], "deny")
+        spit(os.path.join(repo, "new.txt"), "x\n")
+        r, _ = box.hook(bash("git clean -fd", cwd=repo))
+        self.assertIn("1 untracked file: new.txt", r.stdout)
+        self.assertEqual(g("status", "--porcelain").stdout.count("\n"), 2)      # the probe changed nothing
+
+    def test_probes_work_without_proc(self):
+        real = os.listdir
+
+        def no_proc(p="."):
+            if p == "/proc":
+                raise FileNotFoundError(p)
+            return real(p)
+        os.listdir = no_proc
+        try:
+            argvs = list(G._process_argvs())
+        finally:
+            os.listdir = real
+        self.assertTrue(any("ps" in a[0] or "python" in " ".join(a) for a in argvs), argvs[:3])
+        self.assertTrue(G._pid_alive(os.getpid()))
+        dead = subprocess.Popen(["true"])
+        dead.wait()
+        self.assertFalse(G._pid_alive(dead.pid))
+
+    def test_a_local_rule_that_exits_does_not_turn_the_guard_off(self):
+        box = self.box(config=None)
+        d = os.path.join(box.env["CC_GUARD_CONF"], "rules.d")
+        os.makedirs(d)
+        spit(os.path.join(d, "exits.py"), "import sys\nsys.exit(0)\n")
+        spit(os.path.join(d, "late.py"),
+             "import sys\nfrom rules import rule\n\n\n@rule('late', 'warn', 'w', 'f', 's', block=['zz'], allow=['ls'])\n"
+             "def late(cmd, ctx):\n    sys.exit(0)\n")
+        r, _ = box.hook(bash("pkill -f my-server"))
+        self.assertEqual(out(r)["hookSpecificOutput"]["permissionDecision"], "deny")
+        self.assertIn("rules.d/exits.py: not loaded", box.errors())
+
+    def test_absurd_input_is_asked_not_passed(self):
+        box = self.box(config=None)
+        t0 = time.time()
+        r, _ = box.hook(bash("echo " + "{a,b}" * 30))
+        self.assertLess(time.time() - t0, 5)
+        self.assertEqual(r.stdout, "")
+        r, _ = box.hook(bash("echo " + "{a," * 3000))
+        self.assertIn(r.stdout == "" or out(r)["hookSpecificOutput"]["permissionDecision"], (True, "ask"))
+        self.assertNotIn("Traceback", box.errors())
+
+    def test_attended_falls_back_to_the_entrypoint(self):
+        self.assertTrue(G.is_attended({"CLAUDE_CODE_ENTRYPOINT": "cli"}))                     # an older Claude Code
+        self.assertFalse(G.is_attended({"CLAUDE_CODE_ENTRYPOINT": "cli", "CLAUDE_CODE_SESSION_ATTENDED": "0"}))
+        self.assertFalse(G.is_attended({"CLAUDE_CODE_ENTRYPOINT": "sdk-cli", "CLAUDE_CODE_SESSION_ATTENDED": "1"}))
+
+    def test_odd_payloads_and_a_fifo_do_not_hang_or_crash(self):
+        box = self.box(config=None)
+        r, _ = box.hook({"tool_name": "Bash", "tool_input": {"command": ["rm", "-rf", "/"]}, "cwd": 7})
+        self.assertEqual(out(r)["hookSpecificOutput"]["permissionDecision"], "ask")           # unreadable: ask, never pass
+        r, _ = box.hook(None, raw="[1, 2]")
+        self.assertEqual((r.returncode, r.stdout), (0, ""))
+        fifo = os.path.join(box.tmp.name, "f.sh")
+        os.mkfifo(fifo)
+        r, dt = box.hook(bash(f"bash -x {fifo}"))
+        self.assertLess(dt, 10)
+        self.assertEqual(box.errors(), "")
+
+    def test_a_fresh_install_stops_the_classic_disasters(self):
+        box = self.box(config=None)
+        for cmd, want in [('rm -rf "$UNSET_DIR/"', "deny"), ("git push --force origin main", "deny"),
+                          ("dd if=/dev/zero of=/dev/sda", "deny"), ("cat .env", "deny"), ("> ~/.bashrc", "ask"),
+                          ("sudo rm -rf /var/lib", "deny"),
+                          ('psql -c "DROP DATABASE prod"', "ask"), ("terraform destroy", "ask"), ("npm publish", "ask")]:
+            r, _ = box.hook(bash(cmd, cwd="/tmp"))
+            self.assertEqual(out(r)["hookSpecificOutput"]["permissionDecision"], want, cmd)
+        for cmd in ["ls -la", "git status && git diff", "df -h /", "du -sh ~", "npm test", "cat .env.example",
+                    "git commit -m 'explain rm -rf ~'", "docker run -e A=1 --rm img", "echo 'export X=1' >> ~/.bashrc",
+                    "sudo find /var/log -name '*.gz' -delete", "mv ~/.bashrc ~/.bashrc.bak", "echo $MAX_TOKENS"]:
+            r, _ = box.hook(bash(cmd, cwd="/tmp"))
+            self.assertEqual(r.stdout, "", cmd)
+        self.assertEqual(box.errors(), "")
+
+
+class Packaging(unittest.TestCase):
+    def test_the_rules_table_is_generated_from_the_rules(self):
+        r = subprocess.run(PY + [os.path.join(HERE, "cc_guard.py"), "rules", "--md"], capture_output=True, text=True,
+                           env=dict(os.environ, CC_GUARD_CONF="/nonexistent"))
+        self.assertEqual(r.stdout, slurp(os.path.join(HERE, "docs", "RULES.md")), "run: cc-guard rules --md > docs/RULES.md")
+
+    def test_plugin_manifest_matches_the_code(self):
+        plugin = json.loads(slurp(os.path.join(HERE, ".claude-plugin", "plugin.json")))
+        self.assertEqual(plugin["version"], G.__version__)
+        hooks = json.loads(slurp(os.path.join(HERE, "hooks", "hooks.json")))["hooks"]
+        for event, entries in hooks.items():
+            for e in entries:
+                for h in e["hooks"]:
+                    script = h["command"].split("${CLAUDE_PLUGIN_ROOT}/")[1].split('"')[0]
+                    self.assertTrue(os.path.isfile(os.path.join(HERE, script)), (event, script))
+                    self.assertLessEqual(h.get("timeout", 600), 30, event)

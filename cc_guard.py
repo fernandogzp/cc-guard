@@ -23,20 +23,20 @@ It is a wall against mistakes, not a sandbox. See README.md.
 """
 from __future__ import annotations
 
-import calendar
 import fnmatch
-import hashlib
 import json
 import os
 import re
 import sys
 import time
-import traceback
+
+__version__ = "1.1.0"
 
 HOME = os.path.expanduser("~")
 STATE_DIR = os.environ.get("CC_GUARD_STATE", os.path.join(HOME, ".local", "state", "cc-guard"))
 CONF_DIR = os.environ.get("CC_GUARD_CONF", os.path.join(HOME, ".config", "cc-guard"))
 SEVERITY = {"warn": 1, "ask": 2, "deny": 3}
+DECISION_VALUES = ("deny", "ask", "warn", "off")
 MAX_LOG = 5 * 1024 * 1024
 
 # `python3 cc_guard.py ...` runs this file as __main__, and rules.py does `from cc_guard import ...`. Make that the
@@ -49,7 +49,9 @@ SANDBOX_WRAPPERS: set = {"firejail"}     # plus config "sandbox_wrappers"
 _FX = None                               # test fixtures for the filesystem probes below; None = the real machine
 CONFIG_KEYS = {"protected_paths": list, "live_trees": list, "live_configs": list, "secret_paths": list,
                "critical_units": dict, "no_sudo_programs": dict, "pinned_containers": list, "job_gate": str,
-               "sandbox_wrappers": list, "exec_tools": list, "lesson_files": list, "protect_transcripts": bool}
+               "sandbox_wrappers": list, "exec_tools": list, "lesson_files": list, "protect_transcripts": bool,
+               "protect_defaults": bool, "secret_names": list, "default_branches": list, "live_databases": list,
+               "backup_globs": list, "decisions": dict}
 
 
 def isdir(p: str) -> bool:
@@ -85,6 +87,15 @@ def read_config():
             problems.append(f"{k!r} must be a {want.__name__}, ignored")
         else:
             conf[k] = v
+    decisions = conf.get("decisions")
+    if decisions is not None:
+        good = {}
+        for rid, d in decisions.items():
+            if d in DECISION_VALUES:
+                good[str(rid)] = d
+            else:
+                problems.append(f"decisions[{rid!r}] must be one of {'|'.join(DECISION_VALUES)}, ignored")
+        conf["decisions"] = good
     return conf, problems
 
 
@@ -108,29 +119,49 @@ def apply_config(conf: dict):
 # ----------------------------------------------------------------------------------------------------------- parsing
 
 # a shell word right before the heredoc marker, whatever wraps it (timeout 5 bash <<, /bin/bash <<, env bash -s <<)
-SHELL_FED = re.compile(r"(?:^|[\s;&|(/])(?:bash|sh|zsh|dash)(?:\s+-[A-Za-z]+)*\s*<<-?\s*['\"]?[A-Za-z_][A-Za-z0-9_]*['\"]?$")
+HEREDOC_WORD = r"[A-Za-z_][A-Za-z0-9_.-]*"
+SHELL_FED = re.compile(r"(?:^|[\s;&|(/])(?:bash|sh|zsh|dash)(?:\s+-[A-Za-z]+)*\s*<<-?\s*['\"]?" + HEREDOC_WORD + r"['\"]?$")
+HEREDOC_START = re.compile(r"<<(-?)\s*(['\"]?)(" + HEREDOC_WORD + r")\2")
 
 
-def strip_heredocs(s: str) -> str:
-    """Drop heredoc bodies (data, not commands) — except a body fed to a shell (`bash <<EOF`), which is code."""
+def strip_heredocs(s: str, bodies=None) -> str:
+    """Drop heredoc bodies (data, not commands) — except a body fed to a shell (`bash <<EOF`), which is code.
+    `bodies`, when given, collects (delimiter, body) in the order the heredocs end, for the commands that read them."""
     out, pending = [], []
     for line in s.split("\n"):
         if pending:
-            delim, dash, keep = pending[0]
+            delim, dash, keep, buf = pending[0]
             if (line.lstrip("\t") if dash else line).rstrip() == delim:
                 pending.pop(0)
+                if bodies is not None:
+                    bodies.append((delim, "\n".join(buf)))
                 if keep:
                     out.append("")
-            elif keep:
-                out.append(line)
+            else:
+                buf.append(line)
+                if keep:
+                    out.append(line)
             continue
         out.append(line)
-        for m in re.finditer(r"<<(-?)\s*(['\"]?)([A-Za-z_][A-Za-z0-9_]*)\2", line):
+        for m in HEREDOC_START.finditer(line):
             # `<<<` (here-string) never matches: the char after `<<` would be `<`
             if m.start() > 0 and line[m.start() - 1] == "<":
                 continue
-            pending.append((m.group(3), m.group(1) == "-", bool(SHELL_FED.search(line[:m.end()]))))
+            before = line[:m.start()]
+            if before.count("((") > before.count("))"):
+                continue                                # $((1<<n)), ((x<<=2)): a shift, not a heredoc
+            pending.append((m.group(3), m.group(1) == "-", bool(SHELL_FED.search(line[:m.end()])), []))
+    if bodies is not None:
+        bodies.extend((delim, "\n".join(buf)) for delim, _dash, _keep, buf in pending)   # unterminated: what there is
     return "\n".join(out)
+
+
+def _take_body(bodies, delim):
+    for i, (d, text) in enumerate(bodies):
+        if d == delim:
+            del bodies[i]
+            return text
+    return None
 
 
 def _match_paren(s: str, i: int) -> int:
@@ -277,10 +308,54 @@ def tokenize(s: str):
                     break
         if hit:
             continue
-        cur = (cur or []) + [c]
+        if cur is None:
+            cur = []
+        if c == "{" and not (cur and cur[-1] == "$"):
+            c = BRACE_OPEN                      # an unquoted brace: {a,b} expands (see brace_words)
+        elif c == "}":
+            c = BRACE_CLOSE
+        cur.append(c)
         i += 1
     flush()
     return toks, subs
+
+
+BRACE_OPEN, BRACE_CLOSE = "\ue000", "\ue001"     # stand-ins for UNQUOTED { and } between tokenize() and parse()
+
+
+def unbrace(word: str) -> str:
+    return word.replace(BRACE_OPEN, "{").replace(BRACE_CLOSE, "}")
+
+
+def brace_words(word: str, limit: int = 64) -> list:
+    """bash's {a,b} expansion of one word (nested groups included), on the unquoted braces tokenize() marked. A group
+    without a comma ({x}, {1..9}) and anything past `limit` results stay literal."""
+    i = word.find(BRACE_OPEN)
+    if i < 0 or word.count(BRACE_OPEN) > 6:           # past 6 groups the product explodes: keep the word literal
+        return [unbrace(word)]
+    depth, j, commas = 0, i, []
+    while j < len(word):
+        ch = word[j]
+        if ch == BRACE_OPEN:
+            depth += 1
+        elif ch == BRACE_CLOSE:
+            depth -= 1
+            if depth == 0:
+                break
+        elif ch == "," and depth == 1:
+            commas.append(j)
+        j += 1
+    if depth or not commas:                          # unbalanced, {x} or a {1..9} range: literal; expand what follows
+        head = unbrace(word[:i + 1])
+        return [head + r for r in brace_words(word[i + 1:], limit)]
+    out, last = [], i + 1
+    for c in commas + [j]:
+        sub = brace_words(word[:i] + word[last:c] + word[j + 1:], limit)
+        if len(out) + len(sub) > limit:
+            return [unbrace(word)]
+        out += sub
+        last = c + 1
+    return out
 
 
 class Cmd:
@@ -295,7 +370,19 @@ class Cmd:
         self.piped_from = piped_from      # the Cmd whose stdout feeds this one, if any
         self.piped_to = None              # the Cmd this one's stdout feeds, if any
         self.captured = False             # inside $(...) / `...`: stdout becomes a word, not output
+        self.heredocs = []                # bodies of the heredocs this command reads (<<EOF ... EOF)
         self.name = os.path.basename(argv[0]) if argv else ""
+
+    def stdin_text(self) -> str:
+        """What the command line itself feeds this command on stdin: heredoc bodies, a here-string, or the words of an
+        `echo` / `printf` / `cat <<EOF` piped into it. "" when stdin comes from somewhere the guard cannot read."""
+        parts = list(self.heredocs) + [t for op, t in self.redirs if op == "<<<" and t]
+        p = self.piped_from
+        if p is not None and p.name in ("echo", "printf"):
+            parts.append(" ".join(p.args).replace("\\n", "\n") if p.name == "printf" else " ".join(p.args))
+        elif p is not None and p.name == "cat" and p.heredocs:
+            parts.extend(p.heredocs)
+        return "\n".join(parts)
 
     @property
     def sudo(self):
@@ -322,10 +409,35 @@ ASSIGN_RE = re.compile(r"^[A-Za-z_][A-Za-z0-9_]*=")
 VAR_RE = re.compile(r"\$\{([A-Za-z_][A-Za-z0-9_]*)\}|\$([A-Za-z_][A-Za-z0-9_]*)")
 
 
+USER_NAME = os.path.basename(HOME)
+
+
 def expand(word: str, vars_: dict) -> str:
     if word == "~" or word.startswith("~/"):
         word = HOME + word[1:]
-    return VAR_RE.sub(lambda m: vars_.get(m.group(1) or m.group(2), m.group(0)), word)
+    elif word.startswith("~") and re.match(r"~[A-Za-z0-9._-]+(/|$)", word):
+        user, _, rest = word[1:].partition("/")       # ~user: that user's home (ours when it is us, /root for root)
+        home = HOME if user == USER_NAME else ("/root" if user == "root" else os.path.join(os.path.dirname(HOME), user))
+        word = home + ("/" + rest if rest else "")
+
+    def value(m):
+        v = vars_.get(m.group(1) or m.group(2), m.group(0))
+        return v if isinstance(v, str) else m.group(0)        # a loop variable (a list) is expanded by expand_words
+    return VAR_RE.sub(value, word)
+
+
+def expand_words(word: str, vars_: dict, limit: int = 32) -> list:
+    """One word -> the words it stands for: braces first, then variables; a `for` variable gives one word per value."""
+    out = []
+    for w in brace_words(word):
+        variants = [w]
+        for m in VAR_RE.finditer(w):
+            name = m.group(1) or m.group(2)
+            vals = vars_.get(name)
+            if isinstance(vals, list) and vals and len(variants) * len(vals) <= limit:
+                variants = [v.replace(m.group(0), val) for v in variants for val in vals]
+        out += [expand(v, vars_) for v in variants]
+    return out
 
 
 def _take_opts(words, i, with_value=(), no_value_ok=True, long_with_value=()):
@@ -338,6 +450,14 @@ def _take_opts(words, i, with_value=(), no_value_ok=True, long_with_value=()):
             return i
         if w in with_value or w in long_with_value:
             i += 2
+            continue
+        if not w.startswith("--") and len(w) > 2:
+            for n, ch in enumerate(w[1:], start=1):   # -iu user: the last letter of the bundle takes the next word
+                if "-" + ch in with_value:
+                    i += 1 if n < len(w) - 1 else 2   # -uubuntu carries its value; -iu takes the next word
+                    break
+            else:
+                i += 1
             continue
         i += 1
     return i
@@ -355,7 +475,9 @@ def unwrap(words, cwd, vars_, depth):
         w0 = os.path.basename(words[i])
         if w0 == "sudo":
             wrappers.append("sudo")
-            i = _take_opts(words, i + 1, with_value=("-u", "-g", "-C", "-D", "-h", "-p", "-r", "-t", "-T", "-U"))
+            i = _take_opts(words, i + 1, with_value=("-u", "-g", "-C", "-D", "-h", "-p", "-r", "-t", "-T", "-U",
+                                                     "--user", "--group", "--host", "--prompt", "--role", "--type",
+                                                     "--other-user", "--chdir", "--close-from"))
             continue
         if w0 == "env":
             wrappers.append("env")
@@ -377,6 +499,9 @@ def unwrap(words, cwd, vars_, depth):
                     j += 1
                 else:
                     break
+            if j >= len(words):                      # `env` with no command prints the environment: that is the command
+                wrappers.pop()
+                return ["env"], cwd, wrappers, nested
             i = j
             continue
         if w0 == "timeout":
@@ -417,8 +542,9 @@ def unwrap(words, cwd, vars_, depth):
         if w0 == "flock":
             wrappers.append("flock")
             j = _take_opts(words, i + 1, with_value=("-w", "--timeout", "-E", "--conflict-exit-code"))
-            if j < len(words) and words[j - 1:j] == ["-c"]:
-                break
+            tail = words[j + 1:]                       # after the lock file
+            if tail[:1] in (["-c"], ["--command"]) and len(tail) > 1 and depth < 6:
+                return [], cwd, wrappers, parse(tail[1], cwd, dict(vars_), depth + 1)
             i = j + 1                                 # the lock file
             continue
         if w0 in SANDBOX_WRAPPERS:
@@ -458,6 +584,23 @@ def unwrap(words, cwd, vars_, depth):
                     break
             i = j
             continue
+        if w0 in ("docker", "podman") and depth < 6:
+            rest = [w for w in words[i + 1:]]
+            k = 0
+            if rest[:1] == ["compose"]:
+                k = 1
+            if rest[k:k + 1] == ["exec"]:
+                j = i + 1 + k + 1
+                while j < len(words) and words[j].startswith("-"):
+                    j += 2 if words[j] in ("-e", "--env", "-u", "--user", "-w", "--workdir", "--env-file", "--index") else 1
+                if j + 1 < len(words):                   # words[j] is the container; the rest is what runs in it
+                    wrappers.append("docker exec")
+                    i = j + 1
+                    continue
+        if w0 in ("kubectl", "oc") and "exec" in words[i + 1:i + 6] and "--" in words[i + 1:]:
+            wrappers.append("kubectl exec")
+            i = words.index("--", i + 1) + 1
+            continue
         if w0 == "eval":
             nested = parse(" ".join(words[i + 1:]), cwd, dict(vars_), depth + 1) if depth < 6 else \
                 [Cmd(["__opaque__", "eval nested too deep"], [], cwd, [], [])]
@@ -468,14 +611,25 @@ def unwrap(words, cwd, vars_, depth):
             if any("c" in w[1:] for w in opts) or len(words) == i + 1:
                 return [], cwd, wrappers, [Cmd(["__opaque__", "a shell nested too deep"], [], cwd, [], [])]
         if w0 in ("bash", "sh", "dash", "zsh") and depth < 6:
-            j = i + 1
-            script = None
-            while j < len(words) and words[j].startswith("-") and words[j] != "-":
-                if "c" in words[j].lstrip("-") and not words[j].startswith("--"):
-                    if j + 1 < len(words):
-                        script = words[j + 1]
+            j, script, wants = i + 1, None, False
+            while j < len(words):
+                w = words[j]
+                if w in ("-o", "-O", "+o", "+O", "--rcfile", "--init-file"):
+                    j += 2                                # these take a value: bash -euo pipefail -c '...'
+                    continue
+                if w == "--":
+                    j += 1
                     break
-                j += 1
+                if w.startswith("--") or (w[:1] in "-+" and len(w) > 1):
+                    if w.startswith("-") and not w.startswith("--"):
+                        wants = wants or "c" in w[1:]
+                        if w[-1] in "oO" and len(w) > 2:
+                            j += 1                        # -euo pipefail: the bundle's last letter takes the next word
+                    j += 1
+                    continue
+                break
+            if wants and j < len(words):
+                script = words[j]
             if script is not None:
                 nested = parse(script, cwd, dict(vars_), depth + 1)
                 wrappers.append(w0 + " -c")
@@ -493,38 +647,61 @@ def _abspath(p: str, cwd: str) -> str:
     return os.path.normpath(p)
 
 
-def parse(command: str, cwd: str, vars_=None, depth=0):
-    """Command string -> flat list of Cmd (including every substitution and every `bash -c` body)."""
+def parse(command: str, cwd: str, vars_=None, depth=0, bodies=None):
+    """Command string -> flat list of Cmd (including every substitution and every `bash -c` body).
+    `bodies` is passed only for a $(...) body: its heredoc text was already cut out of the enclosing command."""
     vars_ = {} if vars_ is None else vars_
     vars_.setdefault("HOME", HOME)
+    vars_.setdefault("PWD", cwd)
     if depth > 8:                                   # too deep to judge: an opaque command (rule opaque-command), not a pass
         return [Cmd(["__opaque__", "nesting deeper than 8 levels"], [], cwd, [], [])]
-    toks, subs = tokenize(strip_heredocs(command))
+    if bodies is None:
+        bodies = []
+        toks, subs = tokenize(strip_heredocs(command, bodies))
+    else:
+        toks, subs = tokenize(strip_heredocs(command))
     out = []
-    seg_words, seg_redirs = [], []
+    seg_words, seg_redirs, seg_heredocs = [], [], []
     prev_cmd, pipe_pending = None, False
 
     def close(op):
-        nonlocal seg_words, seg_redirs, cwd, prev_cmd, pipe_pending
+        nonlocal seg_words, seg_redirs, seg_heredocs, cwd, prev_cmd, pipe_pending
         words = seg_words
-        while words and words[0] in KEYWORDS:
-            words = words[1:]
-        redirs = seg_redirs
-        seg_words, seg_redirs = [], []
+        redirs, heredocs = seg_redirs, seg_heredocs
+        seg_words, seg_redirs, seg_heredocs = [], [], []
         this = None
-        if words and words[0] in ("for", "select", "case", "function"):
+        while words and unbrace(words[0]) in KEYWORDS:
+            words = words[1:]
+        if words and words[0] == "function":           # `function f { body; }`: only the header goes, the body is code
+            words = words[2:]
+            while words and unbrace(words[0]) in KEYWORDS | {"()"}:
+                words = words[1:]
+        if words and words[0] in ("for", "select"):
+            if len(words) >= 3 and words[2] == "in" and re.fullmatch(r"[A-Za-z_][A-Za-z0-9_]*", words[1]):
+                vals = [x for w in words[3:] for x in expand_words(w, vars_)]
+                if vals:
+                    vars_[words[1]] = vals             # the body's "$d" then stands for every value
+            words = []
+        if words and words[0] == "case":
             words = []
         if words and all(ASSIGN_RE.match(w) for w in words):
             for w in words:
                 k, v = w.split("=", 1)
-                vars_[k] = expand(v, vars_)
+                vars_[k] = expand(unbrace(v), vars_)
             words = []
-        words = [expand(w, vars_) for w in words]
-        redirs = [(o, expand(t, vars_)) for o, t in redirs]
+        words = [x for w in words for x in expand_words(w, vars_)]
+        redirs = [(o, expand(unbrace(t), vars_)) for o, t in redirs]
+        if words and words[0] in ("export", "local", "declare", "typeset", "readonly"):
+            for w in words[1:]:                        # export D=~/x: later words may use $D
+                if ASSIGN_RE.match(w):
+                    k, v = w.split("=", 1)
+                    vars_[k] = expand(v, vars_)
         if words and words[0] in ("cd", "pushd"):
-            target = words[1] if len(words) > 1 else HOME
+            operands = [w for w in words[1:] if not (w.startswith("-") and w != "-" and len(w) <= 2)]
+            target = operands[0] if operands else HOME
             if target != "-":
                 cwd = _abspath(target, cwd)
+                vars_["PWD"] = cwd
             words = []
         if words or redirs:
             argv, c_cwd, wrappers, nested = unwrap(words, cwd, vars_, depth)
@@ -535,6 +712,12 @@ def parse(command: str, cwd: str, vars_=None, depth=0):
                         out.extend(parse(t, c_cwd, dict(vars_), depth + 1))
             if argv or redirs:
                 this = Cmd(argv, words, c_cwd, redirs, wrappers, prev_cmd if pipe_pending else None)
+                this.heredocs = heredocs
+                if argv and this.name in ("bash", "sh", "zsh", "dash") and depth < 6 and this.piped_from is not None \
+                        and not [a for a in this.args if not a.startswith("-")]:
+                    fed = this.stdin_text()            # echo 'cmd' | bash, cat <<EOF | sh: the text is code
+                    if fed:
+                        out.extend(parse(fed, c_cwd, dict(vars_), depth + 1))
                 if pipe_pending and prev_cmd is not None:
                     prev_cmd.piped_to = this
                 out.append(this)
@@ -547,17 +730,21 @@ def parse(command: str, cwd: str, vars_=None, depth=0):
         if kind == "w":
             seg_words.append(val)
         elif kind == "redir":
-            target = toks[k + 1][1] if k + 1 < len(toks) and toks[k + 1][0] == "w" else ""
+            target = unbrace(toks[k + 1][1]) if k + 1 < len(toks) and toks[k + 1][0] == "w" else ""
             if target:
                 k += 1
-            if val not in ("<<", "<<-"):
+            if val in ("<<", "<<-"):
+                body = _take_body(bodies, target)
+                if body is not None:
+                    seg_heredocs.append(body)
+            else:
                 seg_redirs.append((val, target))
         else:
             close(val)
         k += 1
     close(None)
     for sub in subs:
-        for c in parse(sub, cwd, dict(vars_), depth + 1):
+        for c in parse(sub, cwd, dict(vars_), depth + 1, bodies):
             c.captured = True                     # its stdout feeds a word, not the terminal
             out.append(c)
     return out
@@ -568,11 +755,17 @@ def parse(command: str, cwd: str, vars_=None, depth=0):
 def forms(path: str):
     """The literal and the resolved spelling of a path (either may be what a rule names)."""
     p = os.path.normpath(path)
-    try:
-        r = os.path.realpath(p)
-    except OSError:
-        r = p
+    r = _REAL.get(p)
+    if r is None:                                   # one hook call judges one moment: resolve each path once
+        try:
+            r = os.path.realpath(p)
+        except (OSError, ValueError):
+            r = p
+        _REAL[p] = r
     return {p, r}
+
+
+_REAL: dict = {}
 
 
 def is_glob(s: str) -> bool:
@@ -604,6 +797,29 @@ def glob_match(path: str, pattern: str) -> bool:
     return path.startswith("/") == pattern.startswith("/") and m(0, 0)
 
 
+def globs_overlap(a: str, b: str) -> bool:
+    """Can two glob patterns name the same path? Judged segment by segment: a literal segment must match the other
+    side's pattern; two patterns overlap unless their literal prefixes or suffixes disagree. `**` is not handled."""
+    sa, sb = [x for x in a.split("/") if x], [x for x in b.split("/") if x]
+    if len(sa) != len(sb) or "**" in sa or "**" in sb:
+        return False
+    for x, y in zip(sa, sb):
+        gx, gy = is_glob(x), is_glob(y)
+        if not gx and not gy:
+            if x != y:
+                return False
+        elif not gx or not gy:
+            lit, pat = (x, y) if not gx else (y, x)
+            if not fnmatch.fnmatchcase(lit, pat.replace("[^", "[!")):
+                return False
+        else:
+            px, py = re.split(r"[*?\[]", x, maxsplit=1)[0], re.split(r"[*?\[]", y, maxsplit=1)[0]
+            qx, qy = re.split(r"[*?\]]", x)[-1], re.split(r"[*?\]]", y)[-1]
+            if not (px.startswith(py) or py.startswith(px)) or not (qx.endswith(qy) or qy.endswith(qx)):
+                return False
+    return True
+
+
 def relation(target: str, protected: str) -> str | None:
     """'inside' if target is protected or under it; 'ancestor' if deleting target also deletes protected.
     target may be a glob; protected may be a glob (e.g. ~/worktrees/keep-*)."""
@@ -615,7 +831,7 @@ def relation(target: str, protected: str) -> str | None:
                 parts = t_.split("/")
                 for n in range(1, len(parts) + 1):
                     head = "/".join(parts[:n]) or "/"
-                    if glob_match(head, p):
+                    if glob_match(head, p) or (tg and globs_overlap(head, p)):
                         return "inside"
                 pdir = os.path.dirname(p)
                 if pdir == t_ or pdir.startswith(t_ + "/") or (tg and glob_match(pdir, t_)):
@@ -641,16 +857,52 @@ def path_of(word: str, cmd: Cmd) -> str:
 
 # ---------------------------------------------------------------------------------------------------------- context
 
+def _process_argvs():
+    """argv of every process, as lists of words. Linux reads /proc; elsewhere (macOS, BSD) it asks `ps`."""
+    try:
+        pids = [p for p in os.listdir("/proc") if p.isdigit()]
+    except OSError:
+        pids = None
+    if pids:
+        for pid in pids:
+            try:
+                with open(f"/proc/{pid}/cmdline", "rb") as f:
+                    yield [a.decode("utf-8", "replace") for a in f.read(8192).split(b"\0") if a]
+            except OSError:
+                continue
+        return
+    import subprocess
+    try:
+        r = subprocess.run(["ps", "axww", "-o", "args="], capture_output=True, text=True, timeout=2)
+    except Exception:
+        return
+    for line in r.stdout.splitlines():
+        if line.strip():
+            yield line.split()
+
+
+def _pid_alive(pid: int) -> bool:
+    try:
+        os.kill(pid, 0)
+    except ProcessLookupError:
+        return False
+    except OSError:                       # EPERM: it exists, it is someone else's
+        return True
+    return True
+
+
 class Ctx:
     """Everything a rule may consult besides the command. Probes are methods so tests can stub them."""
 
-    def __init__(self, tool="Bash", tool_input=None, cwd=None, attended=True, session_id="", fixtures=None):
+    def __init__(self, tool="Bash", tool_input=None, cwd=None, attended=True, session_id="", fixtures=None,
+                 probe=True):
         self.tool = tool
         self.tool_input = tool_input or {}
         self.cwd = cwd or HOME
         self.attended = attended
         self.session_id = session_id
         self.fx = fixtures                      # test fixtures; None = probe the real machine
+        self.probe = probe                      # False (replay): a probe answers "unknown" instead of running
         self._running = None
         self._config = None
 
@@ -666,6 +918,8 @@ class Ctx:
     def unit_enabled(self, unit: str, user: bool) -> str:
         if self.fx is not None:
             return self.fx.get("units", {}).get(unit, "enabled")
+        if not self.probe:
+            return "unknown"
         import subprocess
         argv = ["systemctl"] + (["--user"] if user else []) + ["is-enabled", unit]
         try:
@@ -677,6 +931,8 @@ class Ctx:
     def held_packages(self) -> set:
         if self.fx is not None:
             return set(self.fx.get("held", []))
+        if not self.probe:
+            return set()
         import subprocess
         try:
             r = subprocess.run(["apt-mark", "showhold"], capture_output=True, text=True, timeout=3)
@@ -684,24 +940,35 @@ class Ctx:
         except Exception:
             return set()
 
+    def listdir(self, path: str) -> list:
+        if self.fx is not None:
+            import datetime
+            today = datetime.datetime.now().strftime("%Y%m%d")
+            return [n.replace("TODAY", today) for n in self.fx.get("listdir", {}).get(os.path.normpath(path), [])]
+        try:
+            return os.listdir(path)
+        except OSError:
+            return []
+
+    def has_program(self, name: str) -> bool:
+        if self.fx is not None:
+            return name in self.fx.get("programs", [])
+        import shutil
+        return shutil.which(name) is not None
+
     def running_paths(self) -> set:
         """Realpaths of files that appear in some running process's argv (scripts being executed)."""
         if self.fx is not None:
             return set(self.fx.get("running", []))
+        if not self.probe:
+            return set()
         if self._running is None:
             found = set()
-            for pid in os.listdir("/proc"):
-                if not pid.isdigit():
-                    continue
-                try:
-                    with open(f"/proc/{pid}/cmdline", "rb") as f:
-                        parts = f.read(8192).split(b"\0")
-                except OSError:
-                    continue
+            for parts in _process_argvs():
                 for a in parts[:3]:
-                    if a.startswith(b"/") or a.startswith(b"~"):
+                    if a.startswith("/") or a.startswith("~"):
                         try:
-                            found.add(os.path.realpath(os.path.expanduser(a.decode("utf-8", "replace"))))
+                            found.add(os.path.realpath(os.path.expanduser(a)))
                         except Exception:
                             pass
             self._running = found
@@ -719,7 +986,7 @@ class Ctx:
         for n in names:
             if not n.endswith(".json") or not n[:-5].isdigit():
                 continue
-            if not os.path.isdir(f"/proc/{n[:-5]}"):
+            if not _pid_alive(int(n[:-5])):
                 continue
             try:
                 with open(os.path.join(d, n)) as f:
@@ -734,10 +1001,56 @@ class Ctx:
         if self.fx is not None:
             return self.fx.get("files", {}).get(path, "")
         try:
+            import stat
+            if not stat.S_ISREG(os.stat(path).st_mode):
+                return ""                               # a FIFO or a device would block the hook
             with open(path, "r", errors="replace") as f:
                 return f.read(limit)
-        except OSError:
+        except (OSError, ValueError):
             return ""
+
+    def env(self, name: str):
+        """An environment variable of the session (the hook inherits the environment the Bash tool's shell gets)."""
+        if self.fx is not None:
+            return self.fx.get("env", {}).get(name)
+        return os.environ.get(name)
+
+    def env_names(self) -> list:
+        """Names of the environment variables that are set and not empty."""
+        if self.fx is not None:
+            return sorted(k for k, v in self.fx.get("env", {}).items() if v)
+        return sorted(k for k, v in os.environ.items() if v)
+
+    def mode(self, path: str):
+        """st_mode of a path, or None if it does not exist."""
+        if self.fx is not None:
+            return self.fx.get("modes", {}).get(os.path.normpath(path))
+        try:
+            return os.stat(path).st_mode
+        except OSError:
+            return None
+
+    def git(self, cwd: str, *args, timeout=2.0):
+        """A read-only git query in `cwd`. -> its output lines; None when `cwd` is not a work tree (or git is absent);
+        "unknown" when git did not answer in time (a rule then says so instead of guessing)."""
+        if self.fx is not None:
+            repo = self.fx.get("git", {}).get(os.path.normpath(cwd))
+            return None if repo is None else list(repo.get(" ".join(args), []))
+        if not self.probe:
+            return "unknown"
+        import subprocess
+        # no optional locks (never write index.lock under the session), no fsmonitor hook from the repository's config
+        argv = ["git", "--no-optional-locks", "-c", "core.fsmonitor=false", "-C", cwd, *args]
+        try:
+            r = subprocess.run(argv, capture_output=True, text=True, timeout=timeout,
+                               env=dict(os.environ, LC_ALL="C", GIT_TERMINAL_PROMPT="0"))
+        except subprocess.TimeoutExpired:
+            return "unknown"
+        except (OSError, ValueError):
+            return None
+        if r.returncode != 0:
+            return None
+        return [ln for ln in r.stdout.split("\n") if ln]
 
     def task_contract(self) -> dict | None:
         """The cc-task contract bound to this session, if any (its `never` globs become walls)."""
@@ -756,14 +1069,11 @@ class Ctx:
 # ------------------------------------------------------------------------------------------------------- evaluation
 
 class Hit:
-    def __init__(self, rule, detail="", cmd=None):
+    def __init__(self, rule, detail="", cmd=None, decision=None):
         self.rule = rule
         self.detail = detail
         self.cmd = cmd
-
-    @property
-    def decision(self):
-        return self.rule.decision
+        self.decision = decision or rule.decision      # the config key "decisions" can change a rule's decision
 
 
 def disabled_rules() -> set:
@@ -774,7 +1084,21 @@ def disabled_rules() -> set:
         return set()
 
 
-def evaluate(ctx: Ctx, rules=None, disabled=None):
+def _call(rule, arg, ctx, strict):
+    """One rule over one command. A rule that raises is skipped for this call and logged: its bug must not take the
+    other rules' verdicts with it. `strict` (tests) lets the exception through instead."""
+    try:
+        return rule.fn(arg, ctx)
+    except BaseException:                             # SystemExit too: a rule that calls sys.exit must not end the hook
+        if strict:
+            raise
+        import traceback
+        _append("errors.log", time.strftime("%Y-%m-%dT%H:%M:%SZ ", time.gmtime()) + f"rule {rule.id} raised, skipped: "
+                + traceback.format_exc().replace("\n", " | "))
+        return None
+
+
+def evaluate(ctx: Ctx, rules=None, disabled=None, strict=None):
     """-> list of Hit for this tool call."""
     global _FX
     _FX = ctx.fx
@@ -783,30 +1107,36 @@ def evaluate(ctx: Ctx, rules=None, disabled=None):
         import rules as R                                  # noqa: E402
         rules = R.RULES
     disabled = disabled_rules() if disabled is None else disabled
+    strict = (ctx.fx is not None) if strict is None else strict
+    overrides = ctx.config().get("decisions") or {}
+    overrides = overrides if isinstance(overrides, dict) else {}
     hits = []
+    cmds = None
     if ctx.tool == "Bash":
-        command = ctx.tool_input.get("command") or ""
-        cmds = parse(command, ctx.cwd)
-        for r in rules:
-            if r.id in disabled or "Bash" not in r.tools:
-                continue
-            if r.whole:
-                d = r.fn(cmds, ctx)
-                if d:
-                    hits.append(Hit(r, d if isinstance(d, str) else ""))
-                continue
-            for c in cmds:
-                d = r.fn(c, ctx)
-                if d:
-                    hits.append(Hit(r, d if isinstance(d, str) else "", c))
-                    break
-    else:
-        for r in rules:
-            if r.id in disabled or ctx.tool not in r.tools:
-                continue
-            d = r.fn(None, ctx)
+        try:
+            cmds = parse(ctx.tool_input.get("command") or "", ctx.cwd)
+        except Exception as e:                           # RecursionError on absurd nesting: unreadable is "ask", not a pass
+            if strict:
+                raise
+            cmds = [Cmd(["__opaque__", f"the parser could not read it ({type(e).__name__})"], [], ctx.cwd, [], [])]
+    for r in rules:
+        decision = overrides.get(r.id, r.decision)
+        if r.id in disabled or decision not in SEVERITY or ctx.tool not in r.tools:
+            continue                                       # "off" (or anything unknown) in decisions: the rule is off
+        if cmds is None:
+            d = _call(r, None, ctx, strict)
             if d:
-                hits.append(Hit(r, d if isinstance(d, str) else ""))
+                hits.append(Hit(r, d if isinstance(d, str) else "", None, decision))
+        elif r.whole:
+            d = _call(r, cmds, ctx, strict)
+            if d:
+                hits.append(Hit(r, d if isinstance(d, str) else "", None, decision))
+        else:
+            for c in cmds:
+                d = _call(r, c, ctx, strict)
+                if d:
+                    hits.append(Hit(r, d if isinstance(d, str) else "", c, decision))
+                    break
     return hits
 
 
@@ -820,7 +1150,7 @@ def verdict(hits, attended: bool):
     for h in sorted(hits, key=lambda h: -SEVERITY[h.decision]):
         r = h.rule
         extra = f" ({h.detail})" if h.detail else ""
-        lines.append(f"cc-guard[{r.id}] {r.decision.upper()}: {r.why}{extra} -> {r.fix}  [source: {r.source}]")
+        lines.append(f"cc-guard[{r.id}] {h.decision.upper()}: {r.why}{extra} -> {r.fix}  [source: {r.source}]")
     if decision == "ask" and not attended:
         decision = "deny"
         lines.append("cc-guard: unattended session (no human to answer), so ASK becomes DENY. Leave it for a human "
@@ -841,10 +1171,14 @@ def hook_output(decision, message):
 
 
 def is_attended(env=None) -> bool:
+    """Can a human answer a prompt? Claude Code sets CLAUDE_CODE_SESSION_ATTENDED (1 in the interactive CLI, 0 under
+    `claude -p`); a version that does not set it is judged by its entrypoint alone (`cli` is the interactive one)."""
     env = os.environ if env is None else env
     if env.get("CC_GUARD_ATTENDED") in ("0", "1"):
         return env["CC_GUARD_ATTENDED"] == "1"
-    return env.get("CLAUDE_CODE_ENTRYPOINT") == "cli" and env.get("CLAUDE_CODE_SESSION_ATTENDED") == "1"
+    if env.get("CLAUDE_CODE_ENTRYPOINT") != "cli":
+        return False
+    return env.get("CLAUDE_CODE_SESSION_ATTENDED", "1") == "1"
 
 
 # ---------------------------------------------------------------------------------------------------------- logging
@@ -865,6 +1199,7 @@ def _append(name: str, line: str):
 
 
 def log_decision(ctx: Ctx, hits, decision):
+    import hashlib
     raw = json.dumps(ctx.tool_input, sort_keys=True, default=str)
     _append("decisions.jsonl", json.dumps({
         "ts": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()), "tool": ctx.tool, "decision": decision,
@@ -885,8 +1220,14 @@ def main_hook(stdin_text: str) -> int:
         return 0
     try:
         data = json.loads(stdin_text or "{}")
+        if not isinstance(data, dict):
+            return 0
         tool, ti = data.get("tool_name", ""), data.get("tool_input") or {}
-        cwd = data.get("cwd") or os.getcwd()
+        ti = ti if isinstance(ti, dict) else {}
+        cwd = data.get("cwd")
+        cwd = cwd if isinstance(cwd, str) and cwd and "\0" not in cwd else os.getcwd()
+        if tool == "Bash" and not isinstance(ti.get("command"), (str, type(None))):
+            ti = {"command": "__opaque__ 'a command the guard cannot read'"}
         conf = load_config()
         if tool in {str(x) for x in conf.get("exec_tools") or []}:
             command, wd = ti.get("command"), ti.get("workdir") or ti.get("cwd")
@@ -909,6 +1250,7 @@ def main_hook(stdin_text: str) -> int:
                 sys.stdout.write(json.dumps(out))
         return 0
     except BaseException:                         # incl. SystemExit: exit 2 would BLOCK the tool call
+        import traceback
         _append("errors.log", time.strftime("%Y-%m-%dT%H:%M:%SZ ", time.gmtime()) + traceback.format_exc()
                 .replace("\n", " | "))
         return 0                                  # fail open, loudly in errors.log
@@ -935,13 +1277,20 @@ def run_tests(verbose=False) -> int:
             count += 1
             tool, payload, attended = _example(ex, r)
             ctx = Ctx(tool=tool, tool_input=payload, cwd=R.TEST_FIXTURES.get("cwd", HOME), attended=attended,
-                      session_id="test-session", fixtures=R.TEST_FIXTURES)
-            got = [h.rule.id for h in evaluate(ctx, disabled=set())]
+                      session_id="test-session", fixtures=None if r.local else R.TEST_FIXTURES)
+            try:                                      # a rule of your own is judged on your machine, not on fixtures
+                got = [h.rule.id for h in evaluate(ctx, disabled=set(), strict=True)]
+            except Exception as e:
+                failures.append(f"{r.id}: raised {type(e).__name__}: {e} on {ex!r}")
+                continue
             ok = (r.id in got) == expect
             if not ok:
                 failures.append(f"{r.id}: expected {'BLOCK' if expect else 'ALLOW'} for {ex!r}, rules hit: {got}")
             elif verbose:
                 print(f"ok  {r.id:28} {'block' if expect else 'allow'}  {ex!r}"[:160])
+    for name, err, _ids in R.LOCAL_RULES:
+        if err:
+            failures.append(f"rules.d/{name}: not loaded: {err}")
     for f in failures:
         print("FAIL", f)
     print(f"cc-guard test: {count - len([f for f in failures if 'expected' in f])}/{count} examples ok, "
@@ -979,16 +1328,80 @@ def cmd_check(argv) -> int:
     return 0 if decision in (None, "warn") else 3
 
 
-def cmd_rules() -> int:
+def _effective(conf):
+    """-> (disabled ids, {id: decision}) as the hook applies them."""
+    over = {k: v for k, v in (conf.get("decisions") or {}).items()}
+    return disabled_rules() | {k for k, v in over.items() if v == "off"}, {k: v for k, v in over.items() if v in SEVERITY}
+
+
+def cmd_rules(argv=()) -> int:
     import rules as R
-    off = disabled_rules()
+    if "--md" in argv:
+        return _rules_markdown(R)
+    off, over = _effective(read_config()[0])
     for r in R.RULES:
         state = "OFF " if r.id in off else ""
-        print(f"{state}{r.decision:5} {r.id:28} {','.join(r.tools):22} {r.why}"[:200])
+        decision = over.get(r.id, r.decision) + ("*" if r.id in over else "")
+        print(f"{state}{decision:6} {r.id:26} {','.join(r.tools):22} {r.why}"[:200])
+    if over:
+        print("* decision changed by \"decisions\" in config.json")
+    return 0
+
+
+def _rules_markdown(R) -> int:
+    """docs/RULES.md: generated, so it cannot drift from the rules (a test compares them)."""
+    def cell(x):
+        return " ".join(str(x).split()).replace("|", "\\|")
+
+    def example(r):
+        ex = min((e for e in r.block if isinstance(e, str) and "\n" not in e), key=len, default=None)
+        return f"`{ex.replace(HOME, '~').replace('|', chr(92) + '|')}`" if ex else "(a file tool call)"
+    groups = [("Work with no config", [r for r in R.RULES if r.id not in R.NEEDS_CONFIG and not r.local]),
+              ("Need a config entry", [r for r in R.RULES if r.id in R.NEEDS_CONFIG and not r.local])]
+    n = sum(len(g) for _, g in groups)
+    examples = sum(len(r.block) + len(r.allow) for _, g in groups for r in g)
+    print(f"# Rules\n\nGenerated by `cc-guard rules --md` from `rules.py` (version {__version__}): {n} rules, {examples} "
+          "examples. `deny` blocks the call, `ask` asks the human (and blocks when nobody is there), `warn` lets it run "
+          "and tells the model why it is risky. Change any of them under `decisions` in the config.\n")
+    for title, rules in groups:
+        keyed = title.startswith("Need")
+        print(f"## {title}\n")
+        head = "| Rule | Decision | What it stops | Example it blocks |" + (" Config key |" if keyed else "")
+        print(head + "\n|" + "---|" * head.count("|", 1))
+        for r in rules:
+            row = f"| `{r.id}` | {r.decision} | {cell(r.why)} | {example(r)} |"
+            print(row + (f" `{R.NEEDS_CONFIG[r.id]}` |" if keyed else ""))
+        print()
+    return 0
+
+
+def cmd_explain(argv) -> int:
+    import rules as R
+    r = next((x for x in R.RULES if argv and x.id == argv[0]), None)
+    if r is None:
+        print("usage: cc-guard explain <rule-id>   (ids: cc-guard rules)", file=sys.stderr)
+        return 2
+    off, over = _effective(read_config()[0])
+    state = "OFF" if r.id in off else over.get(r.id, r.decision)
+    print(f"{r.id}: {state}" + (f" (built-in: {r.decision})" if state != r.decision else "") + f"   tools: {', '.join(r.tools)}")
+    print(f"why:    {r.why}\nfix:    {r.fix}\nsource: {r.source}")
+    if r.id in R.NEEDS_CONFIG:
+        print(f"needs:  {R.NEEDS_CONFIG[r.id]} (silent until the config names something)")
+    if r.local:
+        print(f"from:   rules.d/{r.local}")
+    show = lambda e: e if isinstance(e, str) else json.dumps(e)       # noqa: E731
+    print("blocks, for example:")
+    for e in r.block[:5]:
+        print("   ", show(e).replace("\n", " ⏎ ")[:150])
+    print("lets through, for example:")
+    for e in r.allow[:5]:
+        print("   ", show(e).replace("\n", " ⏎ ")[:150])
+    print(f"turn it off: add {r.id!r} to ~/.config/cc-guard/disabled-rules, or change it: \"decisions\": {{\"{r.id}\": \"warn\"}}")
     return 0
 
 
 def cmd_status(days=1) -> int:
+    import calendar
     since = time.time() - days * 86400
     counts, errors = {}, 0
     try:
@@ -1013,18 +1426,25 @@ def cmd_status(days=1) -> int:
                     t = calendar.timegm(time.strptime(ln[:20], "%Y-%m-%dT%H:%M:%SZ"))
                 except Exception:
                     continue
-                if t >= since and not ln[21:].startswith("config.json: "):
+                if t >= since and not ln[21:].startswith(("config.json: ", "rules.d/")):
                     errors += 1
     except OSError:
         pass
-    print(f"cc-guard, last {days} day(s): {'OFF (kill switch present)' if os.path.exists(os.path.join(CONF_DIR, 'off')) else 'on'}; "
-          f"hook errors (failed open): {errors}")
+    import rules as R
+    conf, problems = read_config()
+    off, over = _effective(conf)
+    ids = {r.id for r in R.RULES}
+    problems = list(problems) + [f"decisions: no rule named {k!r}" for k in (conf.get("decisions") or {}) if k not in ids] \
+        + [f"disabled-rules: no rule named {k!r}" for k in sorted(disabled_rules() - ids)]
+    print(f"cc-guard {__version__}, last {days} day(s): {'OFF (kill switch present)' if os.path.exists(os.path.join(CONF_DIR, 'off')) else 'on'}; "
+          f"{len(R.RULES)} rules ({len(off & ids)} off, {len(over)} changed); hook errors (failed open): {errors}")
     for (rid, dec, who), n in sorted(counts.items(), key=lambda kv: -kv[1]):
         print(f"  {n:5}  {dec:5} {who:10} {rid}")
-    problems = read_config()[1]
+    for name, err, rule_ids in R.LOCAL_RULES:
+        print(f"  rules.d/{name}: " + (f"NOT LOADED: {err}" if err else f"{len(rule_ids)} rule(s): {', '.join(rule_ids)}"))
     for p in problems:
         print(f"  config.json: {p}")
-    return 1 if errors or problems else 0
+    return 1 if errors or problems or any(err for _, err, _ in R.LOCAL_RULES) else 0
 
 
 def cmd_replay(days=3, limit=12) -> int:
@@ -1060,7 +1480,7 @@ def cmd_replay(days=3, limit=12) -> int:
                         command = (b.get("input") or {}).get("command") or ""
                         total += 1
                         ctx = Ctx(tool="Bash", tool_input={"command": command}, cwd=d.get("cwd") or HOME,
-                                  attended=True)
+                                  attended=True, probe=False)     # no probes: the machine has moved on since
                         ctx._config = conf
                         try:
                             hits = evaluate(ctx, disabled=set())
@@ -1088,7 +1508,12 @@ def main(argv=None) -> int:
     if argv[0] == "check":
         return cmd_check(argv[1:])
     if argv[0] == "rules":
-        return cmd_rules()
+        return cmd_rules(argv[1:])
+    if argv[0] == "explain":
+        return cmd_explain(argv[1:])
+    if argv[0] in ("version", "--version"):
+        print(f"cc-guard {__version__}")
+        return 0
     if argv[0] == "status":
         return cmd_status(int(argv[2]) if argv[1:2] == ["--days"] else 1)
     if argv[0] == "replay":
@@ -1096,8 +1521,8 @@ def main(argv=None) -> int:
     if argv[0] == "nudge":
         import nudge
         return nudge.main(sys.stdin.read())
-    print("usage: cc-guard hook|test [-v]|check [--unattended] [--tool T] -- <cmd>|rules|status [--days N]|"
-          "replay [--days N]|nudge", file=sys.stderr)
+    print("usage: cc-guard hook|test [-v]|check [--unattended] [--tool T] -- <cmd>|rules [--md]|explain <rule>|"
+          "status [--days N]|replay [--days N]|version|nudge", file=sys.stderr)
     return 2
 
 
