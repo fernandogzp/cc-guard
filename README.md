@@ -547,6 +547,22 @@ current branch for `push-default-branch`, `systemctl is-enabled`, the process li
 to 2 or 3 seconds, git is asked without taking locks, and when git does not answer in time the verdict
 says so instead of guessing.
 
+## What it runs, reads and sends
+
+It sends nothing and fetches nothing: there is no network code in it.
+
+- **Runs:** `python3` on its own files (`hook.py`, `cc_guard.py`, `rules.py`, `nudge.py`, `cc_task.py`) for each matched
+  tool call. Four read-only programs, each only when a rule needs it and with a 2 or 3 second limit:
+  `git status` / `git symbolic-ref` / `git stash list` in the repository a git command names, `systemctl is-enabled`,
+  `apt-mark showhold`, and `ps` on machines without `/proc`. `cc-task verify` runs the verify command you gave it.
+  Your own files in `~/.config/cc-guard/rules.d/` run too, if you put any there.
+- **Reads:** the tool call Claude Code passes on stdin; `~/.config/cc-guard/` (config, switches, your rules); the
+  process list and `~/.claude/sessions/` (to see which scripts and sessions are live); the NAMES of the environment
+  variables that are set, to tell whether `env` would print a secret (a value is never read into a message, a log or a
+  file); a script or SQL file named on the command line, to see whether it reads a secret or drops a table.
+- **Writes:** `~/.local/state/cc-guard/decisions.jsonl` (time, tool, rule ids, session id, a 16-character hash of the
+  input: never the command itself) and `errors.log`; `cc-task` writes its contracts under `~/.local/share/cc-task/`.
+
 ## Off switches
 
 - Everything: `touch ~/.config/cc-guard/off`.
