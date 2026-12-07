@@ -1,5 +1,39 @@
 # Changelog
 
+## 1.1.1
+
+Closes the five gaps listed under "Known gaps" in 1.1.0.
+
+### Fixed
+
+- `job-gate` sees a heavy job started through a runner: `uv run`, `uvx`, `poetry run`, `pipenv run`, `pdm run`,
+  `rye run`, `hatch run [env:]`, `pipx run`, `conda run`, `npx` (with its options), and `python [options] -m <module>`
+  (`python3 -I -m pytest -n 4`, `uv run python -m pytest -n 4`, `uv run -m pytest`).
+- `secret-in-argv` knows the short forms: `mysql`/`mysqldump`/`mariadb`... `-pSECRET` and `--password=SECRET` (a bare `-p`
+  prompts and passes), `curl -u user:pw` / `--user` / `--proxy-user` (`-u user` prompts and passes; a `$VAR` is judged
+  as before: `-u "$U:$P"` is denied), and a password in the userinfo of a URL in any argument
+  (`scheme://user:pass@host`; `user@host` and `https://host/a:b` pass). `mysql --password db` no longer reads the
+  database name as a password. Not judged: `export`/`local`/`declare`/`readonly`/`typeset` (builtins, nothing reaches
+  an argv), the `-m`/`--message`/`-F` values of `git commit`/`tag`/`merge`/`notes` (prose), and a URL whose host is
+  loopback (`localhost`, `127.0.0.1`, `::1`, `0.0.0.0`: a local dev database).
+- `bash-x-secrets` sees `bash -xc '...'`, `sh -xc`, `bash -x -c`, `bash -o xtrace -c` and `bash -c 'set -x; ...'`
+  sourcing a secrets file; `set +x` turns it off again. The parser marks the commands of an xtrace shell (`Cmd.xtrace`).
+- Two heredocs with the same delimiter, one of them inside `$(...)`, are read by the command that opened each: the
+  parser numbers every `<<DELIM` and matches bodies by number instead of by delimiter name.
+- Commands that run inside a container (`docker exec`, `podman exec`, `docker compose exec`, `kubectl exec`, `oc exec`,
+  including the string of `docker exec c sh -c '...'`) are no longer judged as paths on this machine. Rules that
+  resolve a path or probe state of this machine take `host=True` and see such a command with no program and no
+  arguments, only the redirections the local shell applies around it. Rules about what the command does
+  (`sql-destroy`, `force-push`, `pkill-pgrep-f`, `disk-overwrite`, `guard-switch`, `job-gate`, `secret-in-argv`...)
+  stay active. `print-secrets` skips the host's secret directories for such a command but still denies a reader of a
+  file named like a secret (`docker exec app cat /app/.env`; `.env.example` passes). New: `Cmd.remote`, `Cmd.local_view()`, and the `host` argument of `@rule` for rules of your own.
+
+### Known gaps
+
+- `curl -u "$CREDS"` where one variable holds `user:pw` is not seen (no colon to judge); `redis-cli -a PASSWORD` is not
+  covered.
+- `docker exec c env` / `printenv` is not judged: a container's environment cannot be checked from here.
+
 ## 1.1.0
 
 A fresh install now protects without any config, and the engine was reviewed twice by an adversarial reviewer.
@@ -34,17 +68,6 @@ A fresh install now protects without any config, and the engine was reviewed twi
 - `apt upgrade` asked about tailscale on machines without tailscale.
 - The Grep tool could search a credentials directory that `grep -r` in Bash could not.
 - Protected paths: globs against globs (`rm ~/notes/log/*.md`), replacement by `cp`/`mv`/`tee`/`dd`, `xargs rm`.
-
-### Known gaps
-
-Found by the reviews and not fixed in this version:
-
-- `job-gate` does not see a test runner started through `uv run` or `python -m`.
-- `secret-in-argv` knows the long flags (`--token`, `--password`…) but not `mysql -pSECRET`, `curl -u user:pw` or a
-  password inside a connection URL.
-- `bash-x-secrets` misses `bash -xc '...'`.
-- Two heredocs with the same delimiter, one of them inside `$(...)`, can be read by the wrong command.
-- Paths inside `docker exec` and `kubectl exec` are judged as if they were on this machine.
 
 ### Changed
 

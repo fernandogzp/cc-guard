@@ -23,6 +23,7 @@ It is a wall against mistakes, not a sandbox. See README.md.
 """
 from __future__ import annotations
 
+import copy
 import fnmatch
 import json
 import os
@@ -30,7 +31,7 @@ import re
 import sys
 import time
 
-__version__ = "1.1.0"
+__version__ = "1.1.1"
 
 HOME = os.path.expanduser("~")
 STATE_DIR = os.environ.get("CC_GUARD_STATE", os.path.join(HOME, ".local", "state", "cc-guard"))
@@ -124,17 +125,24 @@ SHELL_FED = re.compile(r"(?:^|[\s;&|(/])(?:bash|sh|zsh|dash)(?:\s+-[A-Za-z]+)*\s
 HEREDOC_START = re.compile(r"<<(-?)\s*(['\"]?)(" + HEREDOC_WORD + r")\2")
 
 
+HEREDOC_MARK = "\ue002"            # tags each `<<DELIM` with the number of its heredoc (see strip_heredocs)
+_MARK_TAIL = re.compile(HEREDOC_MARK + r"\d*")
+_MARK_END = re.compile(HEREDOC_MARK + r"(\d+)$")
+
+
 def strip_heredocs(s: str, bodies=None) -> str:
     """Drop heredoc bodies (data, not commands) — except a body fed to a shell (`bash <<EOF`), which is code.
-    `bodies`, when given, collects (delimiter, body) in the order the heredocs end, for the commands that read them."""
-    out, pending = [], []
+    `bodies`, when given, collects {n: (delimiter, body)} and every `<<DELIM` in the returned text is tagged with the
+    number n of its heredoc (counted in the order the `<<` appear), so that the command that wrote `<<DELIM` takes
+    exactly that body: two heredocs with one delimiter, one of them inside `$(...)`, cannot swap."""
+    out, pending, count = [], [], 0
     for line in s.split("\n"):
         if pending:
-            delim, dash, keep, buf = pending[0]
+            delim, dash, keep, buf, n = pending[0]
             if (line.lstrip("\t") if dash else line).rstrip() == delim:
                 pending.pop(0)
                 if bodies is not None:
-                    bodies.append((delim, "\n".join(buf)))
+                    bodies[n] = (delim, "\n".join(buf))
                 if keep:
                     out.append("")
             else:
@@ -142,7 +150,7 @@ def strip_heredocs(s: str, bodies=None) -> str:
                 if keep:
                     out.append(line)
             continue
-        out.append(line)
+        ends = []
         for m in HEREDOC_START.finditer(line):
             # `<<<` (here-string) never matches: the char after `<<` would be `<`
             if m.start() > 0 and line[m.start() - 1] == "<":
@@ -150,17 +158,29 @@ def strip_heredocs(s: str, bodies=None) -> str:
             before = line[:m.start()]
             if before.count("((") > before.count("))"):
                 continue                                # $((1<<n)), ((x<<=2)): a shift, not a heredoc
-            pending.append((m.group(3), m.group(1) == "-", bool(SHELL_FED.search(line[:m.end()])), []))
+            pending.append((m.group(3), m.group(1) == "-", bool(SHELL_FED.search(line[:m.end()])), [], count))
+            ends.append((m.end(), count))
+            count += 1
+        if bodies is not None:
+            for end, n in reversed(ends):               # a tag left by an enclosing parse (a `bash -c` body) is replaced
+                tail = _MARK_TAIL.match(line, end)
+                line = line[:end] + HEREDOC_MARK + str(n) + line[tail.end() if tail else end:]
+        out.append(line)
     if bodies is not None:
-        bodies.extend((delim, "\n".join(buf)) for delim, _dash, _keep, buf in pending)   # unterminated: what there is
+        for delim, _dash, _keep, buf, n in pending:     # unterminated: what there is
+            bodies[n] = (delim, "\n".join(buf))
     return "\n".join(out)
 
 
-def _take_body(bodies, delim):
-    for i, (d, text) in enumerate(bodies):
-        if d == delim:
-            del bodies[i]
-            return text
+def _take_body(bodies, target):
+    """The body of the heredoc whose `<<` carried this (tagged) delimiter word."""
+    m = _MARK_END.search(target)
+    if m:
+        got = bodies.pop(int(m.group(1)), None)
+        return got[1] if got else None
+    for n in sorted(bodies):                              # an untagged word: the first heredoc with this delimiter
+        if bodies[n][0] == target:
+            return bodies.pop(n)[1]
     return None
 
 
@@ -371,6 +391,8 @@ class Cmd:
         self.piped_to = None              # the Cmd this one's stdout feeds, if any
         self.captured = False             # inside $(...) / `...`: stdout becomes a word, not output
         self.heredocs = []                # bodies of the heredocs this command reads (<<EOF ... EOF)
+        self.xtrace = False               # runs in a shell started with -x (bash -xc '...'): every line is echoed
+        self.in_exec = False              # written inside the string of `docker exec c sh -c '...'`: it runs in the container
         self.name = os.path.basename(argv[0]) if argv else ""
 
     def stdin_text(self) -> str:
@@ -393,6 +415,20 @@ class Cmd:
         return any(w in GATE_WRAPPERS for w in self.wrappers)
 
     @property
+    def remote(self):
+        """Runs inside a container (`docker exec`, `kubectl exec`), not on this machine: its paths are the container's."""
+        return self.in_exec or any(w in REMOTE_WRAPPERS for w in self.wrappers)
+
+    def local_view(self):
+        """What this command does on THIS machine: itself, or for a remote command only what the local shell does
+        around it (its redirections), with no program and no arguments."""
+        if not self.remote:
+            return self
+        v = copy.copy(self)
+        v.argv, v.raw, v.name, v.heredocs = [], [], "", []
+        return v
+
+    @property
     def sandboxed(self):
         return any(w in SANDBOX_WRAPPERS for w in self.wrappers)
 
@@ -403,6 +439,8 @@ class Cmd:
     def __repr__(self):
         return f"Cmd({self.argv!r}, cwd={self.cwd!r}, wrappers={self.wrappers!r}, redirs={self.redirs!r})"
 
+
+REMOTE_WRAPPERS = ("docker exec", "kubectl exec")
 
 KEYWORDS = {"if", "then", "else", "elif", "fi", "do", "done", "while", "until", "!", "{", "}", "time", "esac"}
 ASSIGN_RE = re.compile(r"^[A-Za-z_][A-Za-z0-9_]*=")
@@ -611,10 +649,11 @@ def unwrap(words, cwd, vars_, depth):
             if any("c" in w[1:] for w in opts) or len(words) == i + 1:
                 return [], cwd, wrappers, [Cmd(["__opaque__", "a shell nested too deep"], [], cwd, [], [])]
         if w0 in ("bash", "sh", "dash", "zsh") and depth < 6:
-            j, script, wants = i + 1, None, False
+            j, script, wants, xtrace = i + 1, None, False, False
             while j < len(words):
                 w = words[j]
                 if w in ("-o", "-O", "+o", "+O", "--rcfile", "--init-file"):
+                    xtrace = xtrace or (w == "-o" and words[j + 1:j + 2] == ["xtrace"])
                     j += 2                                # these take a value: bash -euo pipefail -c '...'
                     continue
                 if w == "--":
@@ -623,6 +662,7 @@ def unwrap(words, cwd, vars_, depth):
                 if w.startswith("--") or (w[:1] in "-+" and len(w) > 1):
                     if w.startswith("-") and not w.startswith("--"):
                         wants = wants or "c" in w[1:]
+                        xtrace = xtrace or "x" in w[1:]
                         if w[-1] in "oO" and len(w) > 2:
                             j += 1                        # -euo pipefail: the bundle's last letter takes the next word
                     j += 1
@@ -633,6 +673,8 @@ def unwrap(words, cwd, vars_, depth):
             if script is not None:
                 nested = parse(script, cwd, dict(vars_), depth + 1)
                 wrappers.append(w0 + " -c")
+                if xtrace:
+                    wrappers.append("xtrace")             # `bash -xc '...'`: the body runs with xtrace on
                 return [], cwd, wrappers, nested
             break
         break
@@ -656,7 +698,7 @@ def parse(command: str, cwd: str, vars_=None, depth=0, bodies=None):
     if depth > 8:                                   # too deep to judge: an opaque command (rule opaque-command), not a pass
         return [Cmd(["__opaque__", "nesting deeper than 8 levels"], [], cwd, [], [])]
     if bodies is None:
-        bodies = []
+        bodies = {}
         toks, subs = tokenize(strip_heredocs(command, bodies))
     else:
         toks, subs = tokenize(strip_heredocs(command))
@@ -705,6 +747,9 @@ def parse(command: str, cwd: str, vars_=None, depth=0, bodies=None):
             words = []
         if words or redirs:
             argv, c_cwd, wrappers, nested = unwrap(words, cwd, vars_, depth)
+            for c in nested:                         # the body of `docker exec c sh -c '...'` / `bash -xc '...'`
+                c.in_exec = c.in_exec or any(w in REMOTE_WRAPPERS for w in wrappers)
+                c.xtrace = c.xtrace or "xtrace" in wrappers
             out.extend(nested)
             if argv and os.path.basename(argv[0]) in ("bash", "sh", "zsh", "dash") and depth < 6:
                 for op, t in redirs:                 # bash <<< "cmd": a here-string fed to a shell is code
@@ -1128,12 +1173,12 @@ def evaluate(ctx: Ctx, rules=None, disabled=None, strict=None):
             if d:
                 hits.append(Hit(r, d if isinstance(d, str) else "", None, decision))
         elif r.whole:
-            d = _call(r, cmds, ctx, strict)
+            d = _call(r, [c.local_view() for c in cmds] if r.host else cmds, ctx, strict)
             if d:
                 hits.append(Hit(r, d if isinstance(d, str) else "", None, decision))
         else:
             for c in cmds:
-                d = _call(r, c, ctx, strict)
+                d = _call(r, c.local_view() if r.host else c, ctx, strict)
                 if d:
                     hits.append(Hit(r, d if isinstance(d, str) else "", c, decision))
                     break

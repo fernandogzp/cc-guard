@@ -21,6 +21,12 @@ with open(os.path.join(HERE, "config.example.json")) as _f:
     EXAMPLE_CONFIG = json.load(_f)
 
 
+def cpu():
+    """CPU seconds used by this process and its finished children: a loaded CI runner stretches wall time, not this."""
+    t = os.times()
+    return t.user + t.system + t.children_user + t.children_system
+
+
 class Box:
     """Temp state/conf/task dirs passed by env to subprocesses. config=None means no config file at all."""
 
@@ -151,9 +157,9 @@ class Parser(unittest.TestCase):
         self.assertTrue(G.glob_match("/srv/u/.config/cc-guard", "/srv/*/.config/cc-*"))
         self.assertTrue(G.glob_match("/a/b/c/d", "/a/**/d"))
         self.assertFalse(G.glob_match("/a/x", "/a/[^x]"))
-        t = time.time()
+        t = cpu()
         G.glob_match("/" + "/".join("a" * 1 for _ in range(200)) + "/b", "/" + "/".join(["**"] * 30 + ["*"] * 30) + "/c")
-        self.assertLess(time.time() - t, 1.0)
+        self.assertLess(cpu() - t, 1.0)
 
 
 class Hook(Case):
@@ -408,6 +414,38 @@ class Parser11(unittest.TestCase):
         piped = self.cmds("cat <<EOF | psql\nselect 1;\nEOF")
         self.assertEqual(piped[1].stdin_text(), "select 1;")
 
+    def test_two_heredocs_with_one_delimiter_go_to_the_command_that_opened_each(self):
+        # the first is inside $( ... ) and is read by `cat`; the second is read by psql. Same delimiter, textual order
+        # is not the order the parser visits them (the substitution is parsed after the enclosing command).
+        safe = "X=$(cat <<EOF\nDROP TABLE a;\nEOF\n)\npsql <<EOF\nselect 1;\nEOF"
+        c = {x.name: x for x in self.cmds(safe)}
+        self.assertEqual(c["psql"].stdin_text(), "select 1;")
+        self.assertEqual(c["cat"].stdin_text(), "DROP TABLE a;")
+        self.assertEqual(G.evaluate(G.Ctx(tool="Bash", tool_input={"command": safe}, cwd=H, probe=False),
+                                    disabled=set()), [])
+        swapped = "X=$(cat <<EOF\nselect 1;\nEOF\n)\npsql <<EOF\nDROP TABLE a;\nEOF"
+        c = {x.name: x for x in self.cmds(swapped)}
+        self.assertEqual(c["psql"].stdin_text(), "DROP TABLE a;")
+        self.assertEqual(c["cat"].stdin_text(), "select 1;")
+        hits = G.evaluate(G.Ctx(tool="Bash", tool_input={"command": swapped}, cwd=H, probe=False), disabled=set())
+        self.assertEqual([h.rule.id for h in hits], ["sql-destroy"])
+
+    def test_a_tagged_heredoc_inside_a_shell_string_is_numbered_afresh(self):
+        c = self.cmds("bash -c 'psql <<EOF\nDROP TABLE a;\nEOF\n'\nX=$(cat <<EOF\nselect 1;\nEOF\n)")
+        self.assertEqual([x.name for x in c], ["psql", "cat"])
+
+    def test_bash_xc_marks_its_body_as_xtrace_and_docker_exec_marks_it_remote(self):
+        self.assertTrue(self.cmds("bash -xc 'source /x/y.env'")[0].xtrace)
+        self.assertTrue(self.cmds("sh -o xtrace -c 'echo'")[0].xtrace)
+        self.assertFalse(self.cmds("bash -c 'echo'")[0].xtrace)
+        self.assertFalse(self.cmds("bash -xc 'echo' ; echo done")[1].xtrace)
+        self.assertTrue(self.cmds("docker exec db sh -c 'rm -rf /x'")[0].remote)
+        self.assertTrue(self.cmds("kubectl exec -it pod -- rm -rf /x")[0].remote)
+        self.assertTrue(self.cmds("docker compose exec -T web ls")[0].remote)
+        self.assertFalse(self.cmds("docker run --rm img rm -rf /x")[0].remote)
+        view = self.cmds("docker exec db tee /x > /tmp/o")[0].local_view()
+        self.assertEqual((view.argv, view.redirs), ([], [(">", "/tmp/o")]))
+
     def test_a_shift_is_not_a_heredoc_and_dashed_delimiters_work(self):
         self.assertEqual([x.name for x in self.cmds("echo $((1<<n))\nrm -rf /tmp/x")], ["echo", "rm"])
         self.assertEqual([x.name for x in self.cmds("cat > /tmp/x <<END-OF-FILE\nrm -rf ~\nEND-OF-FILE")], ["cat"])
@@ -433,9 +471,9 @@ class Parser11(unittest.TestCase):
         self.assertEqual(self.cmds("sudo -E env")[0].argv, ["env"])
 
     def test_a_long_unquoted_word_is_tokenized_in_linear_time(self):
-        t0 = time.time()
+        t0 = cpu()
         G.parse("echo " + "A" * 200000, H)
-        self.assertLess(time.time() - t0, 2.0)
+        self.assertLess(cpu() - t0, 2.0)
 
     def test_globs_that_can_name_the_same_path(self):
         self.assertTrue(G.globs_overlap("/n/log/*.md", "/n/log/20[0-9][0-9]-[0-9][0-9].md"))
@@ -547,9 +585,9 @@ class Engine11(Case):
 
     def test_absurd_input_is_asked_not_passed(self):
         box = self.box(config=None)
-        t0 = time.time()
+        t0 = cpu()
         r, _ = box.hook(bash("echo " + "{a,b}" * 30))
-        self.assertLess(time.time() - t0, 5)
+        self.assertLess(cpu() - t0, 5)
         self.assertEqual(r.stdout, "")
         r, _ = box.hook(bash("echo " + "{a," * 3000))
         self.assertIn(r.stdout == "" or out(r)["hookSpecificOutput"]["permissionDecision"], (True, "ask"))

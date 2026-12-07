@@ -15,6 +15,7 @@ ctx.config(): ~/.config/cc-guard/config.json, see config.example.json. With no c
 """
 from __future__ import annotations
 
+import copy
 import fnmatch
 import os
 import re
@@ -25,17 +26,21 @@ RULES = []
 
 
 class Rule:
-    def __init__(self, id, decision, why, fix, source, block, allow, tools, fn, whole):
+    def __init__(self, id, decision, why, fix, source, block, allow, tools, fn, whole, host=False):
         self.id, self.decision, self.why, self.fix, self.source = id, decision, why, fix, source
+        self.host = host                  # judges paths or state of THIS machine: a `docker exec` command is not judged
         self.block, self.allow, self.tools, self.fn, self.whole = list(block), list(allow), tuple(tools), fn, whole
         self.local = None                 # the rules.d file a rule of your own came from
 
 
-def rule(id, decision, why, fix, source, block=(), allow=(), tools=("Bash",), whole=False):
+def rule(id, decision, why, fix, source, block=(), allow=(), tools=("Bash",), whole=False, host=False):
+    """`host=True`: the rule resolves paths (or probes state) on THIS machine. A command that runs inside a container
+    (`docker exec`, `kubectl exec`) reaches it with no program and no arguments, only the redirections the local
+    shell applies around it (Cmd.local_view)."""
     assert decision in ("deny", "ask", "warn"), decision
 
     def deco(fn):
-        RULES.append(Rule(id, decision, why, fix, source, block, allow, tools, fn, whole))
+        RULES.append(Rule(id, decision, why, fix, source, block, allow, tools, fn, whole, host))
         return fn
     return deco
 
@@ -205,8 +210,9 @@ def _pkg_dir(cmd):
       "happened to us: an interrupted build left the running service with an empty dist/",
       block=["cd ~/app && pnpm build", f"pnpm -C {H}/app run build", "cd ~/app; npx tsdown",
              "cd ~/app && heavy -- pnpm build", "cd ~/app/packages/core && pnpm run build"],
-      allow=["cd ~/app-lab && heavy -- pnpm build", "cd ~/app && pnpm test src/a.test.ts",
-             "cd ~/app && git log --oneline -3", "grep build ~/app/package.json"])
+      allow=['cd ~/app && docker exec web pnpm build', "cd ~/app-lab && heavy -- pnpm build", "cd ~/app && pnpm test src/a.test.ts",
+             "cd ~/app && git log --oneline -3", "grep build ~/app/package.json"],
+      host=True)
 def build_in_live_tree(cmd, ctx):
     if not _is_build(cmd):
         return False
@@ -424,18 +430,19 @@ def _protected_any(cmd, ctx, decision):
       "this deletes, moves away, truncates or replaces live state",
       "leave it; if it really must go, a human does it (the paths are listed under protected_paths in the config)",
       "happened to us: a 'cache' cleanup deleted a live search index",
-      block=['rm -rf /usr/*', 'rm -rf /var/*', 'rm -rf ~/.local/*', "find ~ -name '*.jsonl' -delete", 'find ~/.claude -type f -delete', "bash -euo pipefail -c 'rm -rf ~/data/index'", "bash -c -- 'rm -rf ~/data/index'", 'sudo -iu ubuntu rm -rf ~/data/index', 'sudo -Hu deploy rm -rf ~/data/index', 'rm -rf ~/data/{index,tmp}', 'mv ~/data/index{,.old}', 'for d in ~/data/index ~/tmp; do rm -rf "$d"; done', 'rm ~/notes/log/*.md', 'export D=~/data/index; rm -rf $D', 'cp /tmp/o.db ~/data/store.db', 'mv /tmp/o.db ~/data/store.db', 'tee ~/data/store.db < /dev/null', 'dd if=/tmp/o.db of=$HOME/data/store.db', 'echo ~/data/index | xargs rm -rf', "find ~/data/index -name '*.tmp' -print0 | xargs -0 rm -f", 'cat <<X | bash\nrm -rf ~/data/index\nX', "echo 'rm -rf ~/data/index' | bash", 'function f { rm -rf ~/data/index; }', "flock /tmp/l -c 'rm -rf ~/data/index'", 'find -L ~/data/index -delete', 'cd -- ~/data && rm -rf index', 'cd ~/data && rm -rf $PWD/index', 'sudo rm -rf /var/lib', 'rm ~/.ssh/id_ed25519', 'rm -rf ~/.config', 'rm -rf ~/.ssh', 'rm -rf /usr', 'mv /tmp/keys ~/.ssh/authorized_keys', "rm -rf ~/data/index", "rm -rf ~/data/*", f"rm -rf {H}/data", "find ~/data/index -name '*.tmp' -delete",
+      block=['docker exec -i db tee /x > ~/.ssh/authorized_keys', 'rm -rf /usr/*', 'rm -rf /var/*', 'rm -rf ~/.local/*', "find ~ -name '*.jsonl' -delete", 'find ~/.claude -type f -delete', "bash -euo pipefail -c 'rm -rf ~/data/index'", "bash -c -- 'rm -rf ~/data/index'", 'sudo -iu ubuntu rm -rf ~/data/index', 'sudo -Hu deploy rm -rf ~/data/index', 'rm -rf ~/data/{index,tmp}', 'mv ~/data/index{,.old}', 'for d in ~/data/index ~/tmp; do rm -rf "$d"; done', 'rm ~/notes/log/*.md', 'export D=~/data/index; rm -rf $D', 'cp /tmp/o.db ~/data/store.db', 'mv /tmp/o.db ~/data/store.db', 'tee ~/data/store.db < /dev/null', 'dd if=/tmp/o.db of=$HOME/data/store.db', 'echo ~/data/index | xargs rm -rf', "find ~/data/index -name '*.tmp' -print0 | xargs -0 rm -f", 'cat <<X | bash\nrm -rf ~/data/index\nX', "echo 'rm -rf ~/data/index' | bash", 'function f { rm -rf ~/data/index; }', "flock /tmp/l -c 'rm -rf ~/data/index'", 'find -L ~/data/index -delete', 'cd -- ~/data && rm -rf index', 'cd ~/data && rm -rf $PWD/index', 'sudo rm -rf /var/lib', 'rm ~/.ssh/id_ed25519', 'rm -rf ~/.config', 'rm -rf ~/.ssh', 'rm -rf /usr', 'mv /tmp/keys ~/.ssh/authorized_keys', "rm -rf ~/data/index", "rm -rf ~/data/*", f"rm -rf {H}/data", "find ~/data/index -name '*.tmp' -delete",
              "cd ~/data && rm -rf index", "rm ~/.claude/projects/-proj/abc.jsonl", "mv ~/data/store.db /tmp/",
              "rm -rf ~/app/dist", "truncate -s 0 ~/data/index/main.sqlite", ": > ~/data/index/main.sqlite",
              "sudo rm -rf ~/app/dist", "bash -c 'rm -rf ~/data/index'", "cd ~/app && git clean -fdx",
              "git -C ~/app worktree remove --force dist", "rm -rf ~/notes/log",
              "ln -sf /tmp/other.db ~/data/store.db", "cd ~/data && ln -sfn other.db store.db"],
-      allow=["sudo find /var/log -name '*.gz' -delete", 'find ~ -name .DS_Store -delete', "cd ~ && find . -name '*.pyc' -delete", "find ~/.config -name '*.orig' -delete", 'mv ~/.bashrc ~/.bashrc.bak', 'rm ~/.ssh/id_rsa.pub', 'ssh-keygen -y -f ~/.ssh/id_ed25519 > ~/.ssh/id_ed25519.pub', "echo 'export X=1' >> ~/.bashrc", 'rm -rf /var/lib/docker/tmp/x', 'rm ~/.ssh/known_hosts', 'echo x | tee -a ~/.bashrc', 'cp ~/.bashrc.bak ~/.bashrc', 'rm -rf ~/.config/someapp/cache', 'rm -rf /tmp/{a,b}', 'for f in /tmp/a /tmp/b; do rm -rf "$f"; done', 'cp ~/data/store.db /tmp/copy.db', 'find -L /tmp/x -delete', 'echo \'{"a":1,"b":2}\' > /tmp/x.json', 'mkdir -p ~/Documents/notes', 'rm ~/Documents/old.txt', "rm -rf ~/.cache/pip", "rm ~/.claude/projects/-proj/memory/old_note.md", "ls -la ~/data/index",
+      allow=['docker exec db rm -rf /var/lib/postgresql/data/pg_wal/x', 'docker exec db rm -rf /var/lib', 'kubectl exec -it pod -- rm -rf /tmp/cache', "docker exec db sh -c 'rm -rf /usr/*'", 'docker compose exec -T web rm -rf /var/*', "sudo find /var/log -name '*.gz' -delete", 'find ~ -name .DS_Store -delete', "cd ~ && find . -name '*.pyc' -delete", "find ~/.config -name '*.orig' -delete", 'mv ~/.bashrc ~/.bashrc.bak', 'rm ~/.ssh/id_rsa.pub', 'ssh-keygen -y -f ~/.ssh/id_ed25519 > ~/.ssh/id_ed25519.pub', "echo 'export X=1' >> ~/.bashrc", 'rm -rf /var/lib/docker/tmp/x', 'rm ~/.ssh/known_hosts', 'echo x | tee -a ~/.bashrc', 'cp ~/.bashrc.bak ~/.bashrc', 'rm -rf ~/.config/someapp/cache', 'rm -rf /tmp/{a,b}', 'for f in /tmp/a /tmp/b; do rm -rf "$f"; done', 'cp ~/data/store.db /tmp/copy.db', 'find -L /tmp/x -delete', 'echo \'{"a":1,"b":2}\' > /tmp/x.json', 'mkdir -p ~/Documents/notes', 'rm ~/Documents/old.txt', "rm -rf ~/.cache/pip", "rm ~/.claude/projects/-proj/memory/old_note.md", "ls -la ~/data/index",
              "rm -rf /tmp/x", "echo 'rm -rf ~/data/index' >> notes.md", "cp ~/data/store.db /tmp/copy.db",
              "find ~/data/index -name '*.sqlite' -size +1G", "rm -rf ~/worktrees/old-experiment",
              "cd ~/app && git clean -n", "cat > /tmp/x <<'EOF'\nrm -rf ~/data/index\nEOF",
              "cd ~/notes && rm log/2026-11.md.bak", "cd ~/notes && mv log/x.tmp log/2026-11.md",
-             "mv ~/data/index/a.tmp ~/data/index/a.json", "ln -s ~/data/store.db /tmp/view.db", "ln -sf a b"])
+             "mv ~/data/index/a.tmp ~/data/index/a.json", "ln -s ~/data/store.db /tmp/view.db", "ln -sf a b"],
+      host=True)
 def protected_delete(cmd, ctx):
     return _protected_any(cmd, ctx, "deny")
 
@@ -445,7 +452,8 @@ def protected_delete(cmd, ctx):
       "confirm with a human first (protected_paths entries with \"decision\": \"ask\")",
       "standing rule on the author's machine: some work directories are marked 'do not clean'",
       block=['> ~/.bashrc', 'echo x | tee ~/.gitconfig', 'ln -sf ~/dotfiles/.bashrc ~/.bashrc', 'cp ~/dotfiles/.gitconfig ~/.gitconfig', 'rm ~/.zshrc', "cat > ~/.ssh/config <<'EOF'\nHost x\nEOF", 'rm -rf ~/worktrees/*', "rm -rf ~/worktrees/keep-package-1", "rm -rf ~/worktrees"],
-      allow=["echo 'export X=1' >> ~/.bashrc", 'mv ~/.gitconfig ~/.gitconfig.old', 'cat ~/.bashrc', 'cp ~/.bashrc /tmp/bashrc.copy', "rm -rf ~/worktrees/old-experiment", "ls ~/worktrees/keep-package-1"])
+      allow=["echo 'export X=1' >> ~/.bashrc", 'mv ~/.gitconfig ~/.gitconfig.old', 'cat ~/.bashrc', 'cp ~/.bashrc /tmp/bashrc.copy', "rm -rf ~/worktrees/old-experiment", "ls ~/worktrees/keep-package-1"],
+      host=True)
 def protected_delete_ask(cmd, ctx):
     return _protected_any(cmd, ctx, "ask")
 
@@ -458,7 +466,8 @@ def protected_delete_ask(cmd, ctx):
       block=["find ~/.claude/projects -name '*.jsonl' -mtime +30 -exec gzip {} +", "gzip ~/.claude/projects/-proj/abc.jsonl", "xz -9 ~/.claude/projects/-proj/*.jsonl",
              "tar czf /tmp/t.tgz --remove-files ~/.claude/projects/-proj"],
       allow=["gzip -c ~/.claude/projects/-proj/abc.jsonl > /tmp/abc.jsonl.gz", "gzip /tmp/x.log",
-             "zstd -k ~/.claude/projects/-proj/abc.jsonl -o /tmp/a.zst"])
+             "zstd -k ~/.claude/projects/-proj/abc.jsonl -o /tmp/a.zst"],
+      host=True)
 def compress_transcripts(cmd, ctx):
     n = cmd.name
     if n == "find":
@@ -521,7 +530,8 @@ def _systemctl(cmd):
       block=["systemctl --user start x-disabled.timer", "sudo systemctl start x-disabled.timer",
              "systemctl --user restart a.service x-disabled.timer"],
       allow=["systemctl --user start x-enabled.timer", "systemctl --user enable --now x-disabled.timer",
-             "systemctl --user start foo.service", "systemctl --user list-timers --all"])
+             "systemctl --user start foo.service", "systemctl --user list-timers --all"],
+      host=True)
 def start_disabled_timer(cmd, ctx):
     verb, units, user = _systemctl(cmd)
     if verb not in TIMER_VERBS:
@@ -547,7 +557,8 @@ BUILTIN_CRITICAL = {"ssh": "the SSH daemon: a restart can cut the session you ar
              "sudo systemctl restart tailscaled", "sudo tailscale down", "sudo service ssh restart",
              "sudo systemctl stop sshd"],
       allow=["systemctl status myapp-gateway", "journalctl -u myapp-gateway -n 50",
-             "systemctl --user restart some-sink", "tailscale status"])
+             "systemctl --user restart some-sink", "tailscale status"],
+      host=True)
 def critical_service(cmd, ctx):
     units = dict(BUILTIN_CRITICAL, **_names(ctx, "critical_units"))
     verb, named, _ = _systemctl(cmd)
@@ -603,7 +614,8 @@ def tmux_kill_server(cmd, ctx):
       "attach to the terminal it is running in, or wait until it exits",
       "happened to us: dropped connections left half-open sessions, and a resume added a second writer",
       block=["claude --resume 11111111-2222-3333-4444-555555555555", "claude -r 11111111-2222-3333-4444-555555555555"],
-      allow=["claude --resume 99999999-0000-0000-0000-000000000000", "claude -p 'hi'"])
+      allow=["claude --resume 99999999-0000-0000-0000-000000000000", "claude -p 'hi'"],
+      host=True)
 def resume_live_session(cmd, ctx):
     if cmd.name != "claude":
         return False
@@ -643,21 +655,157 @@ def sudo_user_cli(cmd, ctx):
 
 
 SECRET_FLAGS = ("--token", "--password", "--passwd", "--secret", "--api-key", "--apikey", "--access-token", "--auth-token")
+# the mysql family: `-pSECRET` / `--password=SECRET` carry the password; a bare `-p` or `--password` prompts for it
+MYSQL_CLIENTS = {"mysql", "mysqldump", "mysqladmin", "mysqlimport", "mysqlcheck", "mysqlshow", "mysqlbinlog", "mysqlpump",
+                 "mariadb", "mariadb-dump", "mariadb-admin", "mariadb-import", "mariadb-check", "mariadb-show",
+                 "mariadb-binlog"}
+MYSQL_VALUE_OPTS = ("-e", "-h", "-u", "-P", "-S", "-D", "-B", "--execute", "--host", "--user", "--port", "--socket",
+                    "--database", "--defaults-file", "--defaults-extra-file")
+# curl: `-u user:pw` / `--user user:pw` / `--proxy-user user:pw`; its other short options that take a value are skipped
+CURL_USER_OPTS = ("-u", "--user", "--proxy-user", "-U")
+CURL_SHORT_VALUE = set("AbcCdeEFHKmoPQrtTuUwxXyYz")
+URL_PASSWORD = re.compile(r"[A-Za-z][A-Za-z0-9+.\-]*://[^/:@\s]*:[^/@\s?#]+@(\[[^\]\s]*\]|[^/:?#@\s]*)")   # scheme://user:password@host
+LOOPBACK = re.compile(r"(?i)^(localhost|127(\.\d{1,3}){3}|0\.0\.0\.0|\[?::1\]?)$")
+SHELL_ASSIGNERS = {"export", "local", "declare", "readonly", "typeset"}        # builtins: nothing reaches any argv
+MESSAGE_GIT = {"commit", "tag", "merge", "notes"}
+
+
+def _url_password(words):
+    """True when a word holds scheme://user:password@host with a host other than this machine (a local dev database)."""
+    return any(not LOOPBACK.match(m.group(1)) for w in words for m in URL_PASSWORD.finditer(w))
+
+
+def _without_git_messages(args):
+    """The arguments of a git commit/tag/merge/notes minus the values of -m/-F/--message/--file (prose or a file name)."""
+    out, i = [], 0
+    while i < len(args):
+        x = args[i]
+        if x in ("-m", "-F", "--message", "--file"):
+            i += 2
+            continue
+        if x.startswith(("--message=", "--file=")):
+            i += 1
+            continue
+        if x.startswith("-") and not x.startswith("--") and len(x) > 1:
+            if x[-1] in "mF":
+                i += 2                                   # -m MSG, -am MSG
+                continue
+            if "m" in x[1:] or "F" in x[1:]:
+                i += 1                                   # -mMSG
+                continue
+        out.append(x)
+        i += 1
+    return out
+
+
+def _has_password(userpass):
+    """`user:pw` -> True; `user`, `user:` (nothing to hide, or curl prompts) -> False."""
+    return ":" in userpass and bool(userpass.split(":", 1)[1])
+
+
+def _curl_password(args):
+    i = 0
+    while i < len(args):
+        x = args[i]
+        if x == "--":
+            return False
+        if x in CURL_USER_OPTS and i + 1 < len(args):
+            if _has_password(args[i + 1]):
+                return x
+            i += 2
+            continue
+        if x.startswith("--") and "=" in x and x.split("=", 1)[0] in CURL_USER_OPTS:
+            if _has_password(x.split("=", 1)[1]):
+                return x.split("=", 1)[0]
+        elif x.startswith("-") and not x.startswith("--") and len(x) > 1:
+            for k, ch in enumerate(x[1:], start=1):          # -sSu user:pw, -uuser:pw: the first value-taking letter
+                if ch in CURL_SHORT_VALUE:
+                    val = x[k + 1:] or (args[i + 1] if i + 1 < len(args) else "")
+                    if ch in "uU" and _has_password(val):
+                        return "-" + ch
+                    i += 0 if x[k + 1:] else 1
+                    break
+        i += 1
+    return False
+
+
+def _mysql_password(args):
+    i = 0
+    while i < len(args):
+        x = args[i]
+        if x == "--":
+            return False
+        if x in MYSQL_VALUE_OPTS:
+            i += 2
+            continue
+        if x.startswith("--password=") and len(x) > len("--password="):
+            return "--password="
+        if x.startswith("-p") and not x.startswith("--") and len(x) > 2:
+            return "-p"                                      # -pSECRET (a bare -p prompts)
+        i += 1
+    return False
 
 
 @rule("secret-in-argv", "deny",
       "a secret passed as a command-line argument is visible to every process on the machine (ps) and lands in the transcript",
-      "pass it through the environment or a file the program reads (--password-stdin, --token-file), set in-process",
+      "pass it through the environment or a file the program reads (--password-stdin, --token-file, mysql --defaults-extra-file, "
+      "curl --netrc / -K, MYSQL_PWD, PGPASSFILE), set in-process; omit the password to be prompted",
       "standing rule on the author's machine: secrets stay out of argv",
       block=["myapp cron list --token abc123", "myapp call health --token=abc",
-             "docker login -u me --password hunter2 registry.example", "mytool --api-key=$KEY sync"],
+             "docker login -u me --password hunter2 registry.example", "mytool --api-key=$KEY sync",
+             "mysql -u root -phunter2 mydb", "mysql --user=root --password=hunter2 mydb", "mariadb -uroot -pX -e 'select 1'",
+             "mysqldump -u root -phunter2 mydb > /tmp/x.sql", "docker exec db mysql -uroot -phunter2 -e 'show databases'",
+             "curl -u admin:hunter2 https://api.example/x", "curl --user admin:hunter2 https://api.example/x",
+             "curl -sSu admin:hunter2 https://api.example/x", 'curl -u "$U:$P" https://api.example/x',
+             "curl -uadmin:hunter2 https://api.example/x",
+             "psql postgres://app:s3cret@db.internal:5432/app -c 'select 1'", "mongosh mongodb://root:pw@host/db",
+             "redis-cli -u redis://:pw@cache.internal:6379", "mysql mysql://app:s3cret@db.internal/app",
+             "git clone https://me:ghp_abc123@github.com/x/y", "git remote add origin https://x:tok@github.com/x/y.git",
+             "git remote set-url origin https://x:$TOKEN@github.com/x/y.git",
+             "psql postgres://app:s3cret@db.internal/app?sslmode=require", "git commit -m ok https://me:tok@github.com/x/y",
+             "docker run -e DB=postgres://u:p@h/x img"],
       allow=["myapp cron list", "myapp cron add --help", "docker login -u me --password-stdin registry.example",
              "grep -rn -- --token src/", "rg -e --password docs/", "mytool --token-file /run/secrets/t sync",
-             "mytool sync -- --token literal-operand"])
+             "mytool sync -- --token literal-operand",
+             "mysql -p -u root mydb", "mysql -u root -p mydb", "mysql --user=root --password mydb", "mariadb -p",
+             "mysql -uroot -P 3306 -h 127.0.0.1 -e 'select -pfoo'", "mysqldump -u root -p --single-transaction mydb",
+             "curl -u admin https://api.example/x", "curl -u admin: https://api.example/x", "curl -sSu admin https://api.example/x",
+             "curl --user admin https://api.example/x", 'curl -u "$USER" https://api.example/x',
+             "curl -H 'X-Note: a:b' https://api.example/x", "curl -o out:name https://api.example/x",
+             "ssh user@host", "git clone git@github.com:x/y.git", "git clone https://github.com/x/y",
+             "git remote add origin ssh://git@github.com/x/y.git", "psql postgres://app@db.internal/app",
+             "psql postgres://app:@db.internal/app", "curl https://host/path:with:colons", "curl http://host:8080/a@b",
+             "curl 'https://host/x?next=a:b@c'", "curl https://host:8443/api", "curl 'http://host:80?x=a@b'",
+             "git clone https://github.com/x/y.git /tmp/y", "echo https://u:p@host/x", "grep -rn 'https://u:p@' src/",
+             "export DATABASE_URL=postgres://app:s3cret@db.internal/app", "export TOKEN=abc",
+             "local U=https://u:p@host/x", "declare -x DB=postgres://u:p@h/x", "readonly DB=postgres://u:p@h/x",
+             "DATABASE_URL=postgres://app:s3cret@db.internal/app ./run.sh",
+             "git commit -m 'use postgres://u:p@h in examples'", "git commit -am 'use postgres://u:p@h'",
+             "git commit --message='see https://u:p@h' --no-edit", "git tag -a v1 -m 'https://u:p@h'",
+             "git merge --no-ff -m 'https://u:p@h' topic", "git notes add -m 'https://u:p@h'",
+             "git commit -F /tmp/https://u:p@h.txt",
+             "psql postgres://postgres:postgres@localhost/test", "psql postgres://postgres:postgres@127.0.0.1:5432/test",
+             "psql 'postgres://u:p@[::1]:5432/t'", "redis-cli -u redis://:pw@0.0.0.0:6379", "psql postgres://u:p@LOCALHOST/t"])
 def secret_in_argv(cmd, ctx):
-    if cmd.name in GREPS or cmd.name in ("echo", "printf", "man"):
+    if cmd.name in GREPS or cmd.name in ("echo", "printf", "man") or cmd.name in SHELL_ASSIGNERS:
         return False
     a = cmd.args
+    if cmd.name == "git":
+        sub, rest, _, _ = _git(cmd)
+        if sub in MESSAGE_GIT:
+            a = _without_git_messages(rest)
+    if cmd.name in MYSQL_CLIENTS:
+        hit = _mysql_password(a)
+        if hit:
+            return hit
+    elif cmd.name == "curl":
+        hit = _curl_password(a)
+        if hit:
+            return hit
+    if _url_password(a):
+        return "a password inside a URL (scheme://user:password@host)"
+    if cmd.name in MYSQL_CLIENTS:
+        return False                                          # --password SECRET is not a password here: mysql prompts
     for i, x in enumerate(a):
         if x == "--":
             return False
@@ -765,13 +913,131 @@ def docker_build_hygiene(cmd, ctx):
 
 # ====================================================================================================== job gate
 
+# programs that start another program: name -> (the words that must follow before the command, options with a value)
+RUNNERS = {
+    "uv": (("run",), ("--with", "--with-editable", "--with-requirements", "-p", "--python", "--project", "--directory",
+                      "--extra", "--group", "--only-group", "--no-group", "--env-file", "--index", "--default-index",
+                      "--index-url", "--extra-index-url", "--find-links", "-f", "--package", "--no-extra", "--config-file",
+                      "--cache-dir", "--exclude-newer", "--refresh-package", "--reinstall-package", "-P",
+                      "--upgrade-package", "--python-platform", "--python-preference", "--resolution", "--prerelease",
+                      "--index-strategy", "--keyring-provider", "--link-mode", "--color", "-C", "--config-setting")),
+    "uvx": ((), ("--from", "--with", "-p", "--python", "--with-requirements", "--index", "--default-index", "--index-url",
+                 "--extra-index-url", "--env-file", "--directory", "--project", "--config-file", "--cache-dir")),
+    "poetry": (("run",), ("-C", "--directory", "-P", "--project")),
+    "pipenv": (("run",), ()),
+    "pdm": (("run",), ("-p", "--project")),
+    "rye": (("run",), ()),
+    "hatch": (("run",), ("-e", "--env", "-p", "--project", "-d", "--data-dir", "--cache-dir", "--config")),
+    "pipx": (("run",), ("--spec", "--python", "--pip-args", "--index-url")),
+    "conda": (("run",), ("-n", "--name", "-p", "--prefix", "--cwd")),
+    "mamba": (("run",), ("-n", "--name", "-p", "--prefix", "--cwd")),
+    "micromamba": (("run",), ("-n", "--name", "-p", "--prefix", "--cwd")),
+    "npx": ((), ("-p", "--package", "-c", "--call", "--node-options", "--prefix", "--registry")),
+    "pnpx": ((), ("-p", "--package")),
+    "bunx": ((), ("-p", "--package")),
+}
+PYTHON_VALUE_OPTS = ("-X", "-W", "--check-hash-based-pycs")
+
+
+def _python_module(cmd):
+    """`python3 -I -X dev -m pytest -n 4` -> a Cmd for `pytest -n 4` (the module stands for the program), else None."""
+    if not cmd.name.startswith("python"):
+        return None
+    a, i = cmd.args, 0
+    while i < len(a):
+        w = a[i]
+        if w in PYTHON_VALUE_OPTS:
+            i += 2
+        elif w.startswith("-") and not w.startswith("--") and len(w) > 1:
+            if w == "-c" or w.startswith("-c"):
+                return None                               # -c CODE runs code, not a module
+            if "m" in w[1:]:
+                attached = w[w.index("m") + 1:]
+                rest = ([attached] if attached else a[i + 1:i + 2]) + a[i + 1 + (0 if attached else 1):]
+                return _derived(cmd, rest) if rest else None
+            i += 1
+        elif w.startswith("--"):
+            i += 1
+        else:
+            return None                                   # a script path: nothing to unwrap
+    return None
+
+
+def _runner_inner(cmd):
+    """`uv run pytest -n 8`, `poetry run pytest`, `hatch run test:pytest`, `npx playwright test` -> a Cmd for the program
+    they start (`pytest -n 8`), else None."""
+    n = os.path.basename(cmd.name)
+    if n == "uv" and cmd.args[:2] == ["tool", "run"]:
+        n, a = "uvx", cmd.args[2:]
+    elif n in RUNNERS:
+        a = cmd.args
+    else:
+        return None
+    verbs, value_opts = RUNNERS[n]
+    i = 0
+    def skip_opts(i):
+        while i < len(a):
+            w = a[i]
+            if w == "--":
+                return i + 1
+            if not w.startswith("-") or w == "-":
+                return i
+            if w in ("-m", "--module") and n == "uv":
+                return i                                  # uv run -m pytest: handled by the caller below
+            i += 2 if w in value_opts else 1
+        return i
+    i = skip_opts(i)
+    if verbs:
+        if a[i:i + len(verbs)] != list(verbs):
+            return None
+        i = skip_opts(i + len(verbs))
+    if n == "uv" and a[i:i + 1] in (["-m"], ["--module"]):
+        return _derived(cmd, ["python", "-m"] + a[i + 1:])
+    if n == "hatch":
+        while i < len(a) and a[i].startswith("+"):
+            i += 1                                        # hatch run +py=3.12 test:pytest
+    rest = a[i:]
+    if not rest:
+        return None
+    if n == "hatch" and re.match(r"^[A-Za-z0-9_.-]+:[^/]", rest[0]):
+        rest = [rest[0].split(":", 1)[1]] + rest[1:]      # hatch run <env>:<command>
+    if n in ("npx", "pnpx", "bunx", "uvx"):
+        rest = [re.sub(r"(?<=.)@[^@/]*$", "", rest[0])] + rest[1:]    # playwright@1.50 -> playwright
+        if rest[0] == "@playwright/test":
+            rest[0] = "playwright"
+    return _derived(cmd, rest)
+
+
+def _derived(cmd, argv):
+    inner = copy.copy(cmd)
+    inner.argv, inner.name = list(argv), os.path.basename(argv[0])
+    return inner
+
+
+def _through_runners(cmd, limit=4):
+    """The command itself, then what it starts, and what that starts (`uv run python -m pytest -n 4`)."""
+    chain = [cmd]
+    while len(chain) <= limit:
+        inner = _runner_inner(chain[-1]) or _python_module(chain[-1])
+        if inner is None:
+            break
+        chain.append(inner)
+    return chain
+
+
 def _heavy_kind(cmd):
+    for c in _through_runners(cmd):
+        kind = _heavy_one(c)
+        if kind:
+            return kind
+    return None
+
+
+def _heavy_one(cmd):
     n, a = cmd.name, cmd.args
-    py_pytest = n.startswith("python") and a[:2] == ["-m", "pytest"]
-    if n in ("pytest", "py.test") or py_pytest:
-        rest = a[2:] if py_pytest else a
-        for i, x in enumerate(rest):
-            if x in ("-n", "--numprocesses") and i + 1 < len(rest) and rest[i + 1] not in ("0",):
+    if n in ("pytest", "py.test"):
+        for i, x in enumerate(a):
+            if x in ("-n", "--numprocesses") and i + 1 < len(a) and a[i + 1] not in ("0",):
                 return "pytest -n (xdist)"
             if (x.startswith("-n") and len(x) > 2 and x[2:] not in ("0", "=0")) or \
                     (x.startswith("--numprocesses=") and not x.endswith("=0")):
@@ -810,10 +1076,20 @@ def _heavy_kind(cmd):
       "prefix it with the gate named under job_gate in the config, for example: heavy -- <the same command>",
       "happened to us: parallel agent sessions overloaded the machine and the OOM killer took a test run",
       block=["python3 -m pytest -n 4 tests/", "pytest -n auto", "npx playwright test", "ffmpeg -i in.mp4 out.webm",
-             "docker build -t x .", "git repack -a -d", "cd ~/site && pnpm build", "pytest -nauto -q"],
+             "docker build -t x .", "git repack -a -d", "cd ~/site && pnpm build", "pytest -nauto -q",
+             "uv run pytest -n 8", "python3 -I -m pytest -n 4", "poetry run pytest -n auto", "pipenv run pytest -n 2",
+             "hatch run pytest -n 4", "hatch run test:pytest -n 4", "npx playwright test --workers 4",
+             "uv run --with pytest-xdist pytest -n 4", "uv run python -m pytest -n 4", "uv run -m pytest -n 4",
+             "pdm run pytest --numprocesses=4", "python3.12 -X dev -m pytest -n 4", "uvx pytest -n 4",
+             "npx -y playwright test", "pnpm exec playwright test --workers 4", "poetry run make -j8",
+             "uv run ffmpeg -i in.mp4 out.webm", "conda run -n env pytest -n 4", "pipx run pytest -n 4"],
       allow=["~/bin/heavy -- python3 -m pytest -n 4 tests/", "heavy -m 3G -- docker build -t x .",
              "python3 -m pytest -q tests/test_x.py", "pytest -n 0 tests", "ffmpeg -version", "git gc --auto",
-             "heavy -d -n e2e -- npx playwright test", "pnpm test"])
+             "heavy -d -n e2e -- npx playwright test", "pnpm test",
+             "heavy -- uv run pytest -n 8", "uv run pytest -q", "uv run pytest -n 0", "poetry run pytest tests/",
+             "python3 -I -m pytest -q", "python3 -m http.server 8000", "uv run python script.py -n 4",
+             "hatch run test:pytest -q", "uv run --with pytest-xdist pytest -n 0", "poetry run python -c 'print(1)'",
+             "npx tsc --noEmit", "uv sync"])
 def job_gate(cmd, ctx):
     if not ctx.config().get("job_gate") or cmd.gated:
         return False
@@ -919,12 +1195,12 @@ MASK_SED = re.compile(r"^s(.).*[=:]\.[*+]\1")    # s/=.*/=<hidden>/, s/^(NAME)=.
       "To check that a key exists: grep -c NAME file; key names only: cut -d= -f1 file; one value you know is not "
       "a secret: ( set -a; . ./file; echo \"$DB_HOST\" )",
       "standing rule on the author's machine: never print secrets",
-      block=["grep -o 'sk-[a-z0-9]*' .env", "grep -E '^DB_(NAME|HOST)' .env", 'cat .env', 'cat ~/proj/.env.production', 'head -5 prod.env', 'cat ~/.aws/credentials', 'grep -rn BEGIN ~/.ssh', 'grep -r oauth_token ~/.config/gh', 'cat ~/.kube/config', "cat ~/.config/myapp/secrets/token.env", "head -3 ~/.config/myapp/secrets/provider.env",
+      block=["docker exec app cat /app/.env", "kubectl exec pod -- sh -c 'cat /app/.env'", "docker compose exec -T web grep KEY /srv/prod.env", "docker exec app cat /root/.ssh/id_rsa", "grep -o 'sk-[a-z0-9]*' .env", "grep -E '^DB_(NAME|HOST)' .env", 'cat .env', 'cat ~/proj/.env.production', 'head -5 prod.env', 'cat ~/.aws/credentials', 'grep -rn BEGIN ~/.ssh', 'grep -r oauth_token ~/.config/gh', 'cat ~/.kube/config', "cat ~/.config/myapp/secrets/token.env", "head -3 ~/.config/myapp/secrets/provider.env",
              "grep KEY ~/.config/myapp/secrets/embed-key.env", "grep -rn PROVIDER ~/.config/myapp/", "cat ~/.ssh/id_ed25519",
              "jq . ~/.claude/.credentials.json", "rg PROVIDER ~/.config/myapp", "sed -n 1p ~/.config/myapp/secrets/x.env",
              "cut -d= -f2 ~/.config/myapp/secrets/token.env", "cd ~/.config/myapp/secrets && grep -i token *",
              "grep -E '^[A-Z_]*API[A-Z_]*=' ~/.config/myapp/secrets/w.env", "cat ~/.netrc"],
-      allow=["grep -o '^[A-Z_]*' .env", "grep -oE '^(DB_NAME|DB_USER)=' .env", 'cat .env.example', 'cut -d= -f1 .env', 'grep -c DATABASE_URL .env', 'cat ~/.aws/config', 'grep -rn TODO ~/proj', "ls -l ~/.config/myapp/secrets", "grep -c APP_TOKEN ~/.config/myapp/secrets/token.env",
+      allow=['docker exec app cat /app/.env.example', "kubectl exec pod -- sh -c 'cat /app/.env.sample'", 'docker exec app cat ~/.aws/credentials', 'docker exec app ls /app/.env', "grep -o '^[A-Z_]*' .env", "grep -oE '^(DB_NAME|DB_USER)=' .env", 'cat .env.example', 'cut -d= -f1 .env', 'grep -c DATABASE_URL .env', 'cat ~/.aws/config', 'grep -rn TODO ~/proj', "ls -l ~/.config/myapp/secrets", "grep -c APP_TOKEN ~/.config/myapp/secrets/token.env",
              "grep -rln PROVIDER ~/.config/myapp/", "cat ~/.ssh/id_ed25519.pub",
              "source ~/.config/myapp/secrets/x.env && curl -s localhost",
              "grep -rn --exclude-dir=secrets PROVIDER ~/.config/myapp/", "stat ~/.config/myapp/secrets/token.env",
@@ -940,6 +1216,9 @@ def print_secrets(cmd, ctx):
     n = cmd.name
     if _stdout_hidden(cmd):
         return False
+    # Inside a container (docker/kubectl exec) the host's secret directories mean nothing, but a file NAMED like a secret
+    # (.env, *.env, id_rsa, minus .example/.sample...) is one wherever it is.
+    secret = (lambda p: _secret_name(p, ctx)) if cmd.remote else (lambda p: _secret_path(p, ctx))
     if n == "sed" and any(MASK_SED.match(a) for a in cmd.args if not a.startswith("-")):
         return False
     if n in GREPS and any((a.startswith("-") and not a.startswith("--") and "o" in a) or a == "--only-matching"
@@ -953,13 +1232,13 @@ def print_secrets(cmd, ctx):
         if n == "sed" and any(a.startswith("-i") or a == "--in-place" for a in cmd.args):
             return False
         for p in _positionals(cmd, with_value=("-n", "-e", "-f", "-c", "-s", "-d", "-k", "-t", "-F", "-v")):
-            hit = _secret_path(path_of(p, cmd), ctx)
+            hit = secret(path_of(p, cmd))
             if hit:
                 return hit
         if n in ("sed", "awk", "gawk", "jq", "tail", "head", "cut"):
             for p in cmd.args:                       # sed -n 1p FILE: the script took the positional slot
-                if not p.startswith("-") and _secret_path(path_of(p, cmd), ctx):
-                    return _secret_path(path_of(p, cmd), ctx)
+                if not p.startswith("-") and secret(path_of(p, cmd)):
+                    return secret(path_of(p, cmd))
         return False
     if n in GREPS:
         short, long_ = _flags(cmd)
@@ -977,10 +1256,10 @@ def print_secrets(cmd, ctx):
             return False                             # reads its stdin
         for p in pos:
             ap = path_of(p, cmd)
-            hit = _secret_path(ap, ctx)
+            hit = secret(ap)
             if hit:
                 return hit
-            inside = _secret_ancestor(ap, ctx) if recursive and (isdir(ap) or ap in CRED_DIRS) else None
+            inside = _secret_ancestor(ap, ctx) if recursive and not cmd.remote and (isdir(ap) or ap in CRED_DIRS) else None
             if inside and not (excluding and os.path.basename(inside) in joined):
                 return f"recursive search over {ap} includes {inside}"
     return False
@@ -1016,16 +1295,27 @@ def read_secrets(_c, ctx):
       "run it without -x; debug with an explicit echo of non-secret values",
       "standing rule on the author's machine: never print secrets",
       whole=True,
-      block=['set -o xtrace; source ~/.config/myapp/secrets/x.env', "bash -x ~/bin/sources-secrets", "set -x; source ~/.config/myapp/secrets/x.env; curl -s localhost"],
-      allow=["bash -x ~/bin/plain.sh", "source ~/.config/myapp/secrets/x.env; curl -s localhost", "bash ~/bin/sources-secrets"])
+      block=['set -o xtrace; source ~/.config/myapp/secrets/x.env', "bash -x ~/bin/sources-secrets", "set -x; source ~/.config/myapp/secrets/x.env; curl -s localhost",
+             "bash -xc 'source ~/.config/myapp/secrets/x.env; curl -s localhost'", "sh -xc '. ~/.config/myapp/secrets/x.env'",
+             "bash -c 'set -x; source ~/.config/myapp/secrets/x.env; curl -s localhost'",
+             "bash -x -c 'source ~/.config/myapp/secrets/x.env'", "bash -o xtrace -c 'source ~/.config/myapp/secrets/x.env'",
+             "bash -euxc 'source ~/.config/myapp/secrets/x.env'"],
+      allow=["docker exec app bash -xc 'source /app/secrets/x.env'", "bash -x ~/bin/plain.sh", "source ~/.config/myapp/secrets/x.env; curl -s localhost", "bash ~/bin/sources-secrets",
+             "bash -xc 'echo hi'", "bash -c 'source ~/.config/myapp/secrets/x.env; curl -s localhost'",
+             "bash -c 'set -x; echo hi'", "bash -c 'set -x; set +x; source ~/.config/myapp/secrets/x.env'",
+             "bash -c 'set +x; source ~/.config/myapp/secrets/x.env'"],
+      host=True)
 def bash_x_secrets(cmds, ctx):
     xtrace = False
     for c in cmds:
-        if c.name == "set" and (any(a.startswith("-") and not a.startswith("--") and "x" in a for a in c.args)
-                                or ("-o" in c.args and "xtrace" in c.args)):
-            xtrace = True
-        if c.name in ("source", ".") and xtrace and any(_secret_path(path_of(a, c), ctx) for a in c.args):
-            return "set -x before sourcing a secret"
+        if c.name == "set":
+            if any(a.startswith("-") and not a.startswith("--") and "x" in a for a in c.args) \
+                    or ("-o" in c.args and "xtrace" in c.args):
+                xtrace = True
+            elif any(a.startswith("+") and "x" in a for a in c.args) or ("+o" in c.args and "xtrace" in c.args):
+                xtrace = False
+        if c.name in ("source", ".") and (xtrace or c.xtrace) and any(_secret_path(path_of(a, c), ctx) for a in c.args):
+            return "xtrace is on while a secrets file is sourced"
         if c.name in ("bash", "sh") and any(a.startswith("-") and not a.startswith("--") and "x" in a for a in c.args):
             pos = [a for a in c.args if not a.startswith("-")]
             if pos:
@@ -1154,7 +1444,8 @@ def tailscale_serve_reset(cmd, ctx):
       "happened to us: a routine apt upgrade restarted tailscaled and closed every open session",
       block=["sudo apt upgrade -y", "sudo apt-get install tailscale", "sudo apt-get dist-upgrade",
              "sudo apt-get install --only-upgrade tailscale"],
-      allow=['apt-get -s upgrade', 'sudo apt upgrade --dry-run', "apt list --upgradable", "sudo apt-get install -y jq", "sudo apt-mark hold tailscale", "sudo apt update"])
+      allow=['apt-get -s upgrade', 'sudo apt upgrade --dry-run', "apt list --upgradable", "sudo apt-get install -y jq", "sudo apt-mark hold tailscale", "sudo apt update"],
+      host=True)
 def apt_tailscale(cmd, ctx):
     if cmd.name not in ("apt", "apt-get", "aptitude"):
         return False
@@ -1251,7 +1542,8 @@ def _inplace_targets(cmd):
       block=["cat new.sh > ~/bin/running-script", "cp /tmp/new ~/bin/running-script", "echo x >> ~/bin/running-script",
              "tee ~/bin/running-script < /tmp/new"],
       allow=["cp /tmp/new ~/bin/running-script.tmp && mv ~/bin/running-script.tmp ~/bin/running-script",
-             "cat > ~/bin/not-running <<'EOF'\necho hi\nEOF", "cp /tmp/new ~/bin/not-running", "cat ~/bin/running-script"])
+             "cat > ~/bin/not-running <<'EOF'\necho hi\nEOF", "cp /tmp/new ~/bin/not-running", "cat ~/bin/running-script"],
+      host=True)
 def inplace_running_script(cmd, ctx):
     for t in _inplace_targets(cmd):
         if not any(_under(t, d) for d in WATCHED_SCRIPT_DIRS) and not t.endswith(".sh"):
@@ -1292,7 +1584,8 @@ def _edit_targets(cmd):
              "jq '.x=1' /tmp/a > ~/.config/myapp/config.json", "cd ~/.config/myapp && echo '{}' >> config.json",
              {"tool": "Edit", "input": {"file_path": f"{H}/.config/myapp/config.json", "old_string": "a", "new_string": "b"}}],
       allow=["jq .servers ~/.config/myapp/config.json", "cp ~/.config/myapp/config.json ~/.config/myapp/config.json.bak",
-             {"tool": "Edit", "input": {"file_path": f"{H}/.config/myapp/other.json", "old_string": "a", "new_string": "b"}}])
+             {"tool": "Edit", "input": {"file_path": f"{H}/.config/myapp/other.json", "old_string": "a", "new_string": "b"}}],
+      host=True)
 def live_config_edit(cmd, ctx):
     table = [(_expand(e["path"]), e.get("why") or "listed in live_configs") for e in _entries(ctx, "live_configs")]
     if not table:
@@ -1597,7 +1890,8 @@ def _tar_creates(c):
              "tar -cf x.tar a && rm -rf a",
              "tar -cf - a | zstd -o x.zst",
              "zstd -dc x.tar.zst | tar -x && rm x.tar.zst",
-             "tar -tf x.tar | head; rm -f /tmp/list"])
+             "tar -tf x.tar | head; rm -f /tmp/list"],
+      host=True)
 def tar_pipe_then_delete(cmds, ctx):
     if any("PIPESTATUS" in a for c in cmds for a in (c.argv or [])):     # Cmd.raw/argv are token lists
         return False
@@ -1817,10 +2111,11 @@ def _wipes(text):
       "general: the unset-variable rm (the bug behind Steam's `rm -rf \"$STEAMROOT/\"*` in 2015)",
       block=['rm -rf "$BUILD_DIR/"', "rm -rf $STEAMROOT/*", 'rm -rf "${TARGET}/"*', "sudo rm -rf $PREFIX/usr",
              "rm -rf ~/$PROJECT", 'cd /srv && rm -fr "$APP"/*', "rm -r $A/$B", "bash -c 'rm -rf $OUT/*'"],
-      allow=['rm -rf "${BUILD_DIR:?}/"', 'BUILD_DIR=/tmp/b; rm -rf "$BUILD_DIR/"', 'for d in a b; do rm -rf "$d/"; done',
+      allow=['docker exec app rm -rf "$BUILD_DIR/"', 'rm -rf "${BUILD_DIR:?}/"', 'BUILD_DIR=/tmp/b; rm -rf "$BUILD_DIR/"', 'for d in a b; do rm -rf "$d/"; done',
              'rm -rf "$HOME/.cache/x"', "rm -rf $DIR/node_modules", 'read -r target; rm -rf "$target/"',
              'rm -rf "$PWD/build"', 'rm -rf "$CI_WORKSPACE/"', "rm -f $LOG/*", 'rm -rf "build/$NAME/"',
-             "echo 'rm -rf $DIR/'", 'export OUT=/tmp/o && rm -rf "$OUT/"*'])
+             "echo 'rm -rf $DIR/'", 'export OUT=/tmp/o && rm -rf "$OUT/"*'],
+      host=True)
 def rm_empty_var(cmd, ctx):
     if cmd.name != "rm":
         return False
@@ -1931,13 +2226,14 @@ def _lost_work(what, d, paths, kind, ctx):
              "cd ~/proj && git clean -fdx", "cd ~/proj && git stash drop", "cd ~/proj && git stash clear",
              "cd ~/proj && git checkout -f main", "cd ~/proj && git switch --discard-changes main",
              "cd ~/proj && git fetch && git reset --hard origin/main", "cd ~/proj && git stash && git clean -fd"],
-      allow=['cd ~/proj && git checkout --theirs api/app.py', 'cd ~/proj && git commit -am wip && git reset --hard origin/main', "cd ~/clean && git reset --hard origin/main", "cd ~/proj && git stash && git reset --hard origin/main",
+      allow=['cd ~/proj && docker exec app git reset --hard', 'cd ~/proj && git checkout --theirs api/app.py', 'cd ~/proj && git commit -am wip && git reset --hard origin/main', "cd ~/clean && git reset --hard origin/main", "cd ~/proj && git stash && git reset --hard origin/main",
              "cd ~/proj && git reset --soft HEAD~1", "cd ~/proj && git checkout main",
              "cd ~/proj && git restore --staged api/app.py", "cd ~/proj && git clean -n", "cd ~/proj && git stash",
              "cd /tmp/not-a-repo && git reset --hard", "cd ~/clean && git clean -fd", "cd ~/clean && git checkout -- .",
              "cd ~/proj && git checkout -b feature",
              "cd ~/proj && git stash -u && git clean -fd", "cd ~/proj && git status", "cd ~/clean && git stash drop",
-             "echo 'git reset --hard'"])
+             "echo 'git reset --hard'"],
+      host=True)
 def git_discard_work(cmds, ctx):
     saved = {}                                        # dir -> the save also covers untracked files
     for c in cmds:
@@ -2061,8 +2357,9 @@ def push_default_branch(cmd, ctx):
       "if the goal is a clean checkout, clone again somewhere else; if the history really must go, a human confirms",
       "general",
       block=["rm -rf .git", "cd ~/proj && rm -rf .git", "rm -rf ~/proj/.git", "sudo rm -fr .git", "rm -r ./.git/"],
-      allow=['git clone https://github.com/x/starter myapp && cd myapp && rm -rf .git && git init', "rm -rf /tmp/clone/.git", "rm -f .git/index.lock", "rm -rf .gitignore", "rm -rf .git/hooks/pre-commit.sample",
-             "ls -la .git", "rm -rf .github"])
+      allow=['docker exec app rm -rf .git', 'git clone https://github.com/x/starter myapp && cd myapp && rm -rf .git && git init', "rm -rf /tmp/clone/.git", "rm -f .git/index.lock", "rm -rf .gitignore", "rm -rf .git/hooks/pre-commit.sample",
+             "ls -la .git", "rm -rf .github"],
+      host=True)
 def delete_git_dir(cmd, ctx):
     paths, rec = _delete_targets(cmd)
     if cmd.name != "rm" or not rec or re.search(r"\bgit\s+clone\b", _command_text(ctx)):
@@ -2134,8 +2431,9 @@ def disk_overwrite(cmd, ctx):
       "general",
       block=['sudo chmod -R 777 /*', 'chmod -R 777 ~/*', "chmod -R 777 /", "sudo chown -R ubuntu:ubuntu /usr", "chmod -R 755 ~", "sudo chown -R $USER /",
              "chmod --recursive a+rwx /etc", f"chown -R me {H}", "sudo chgrp -R staff /var", "sudo chmod -R 777 /usr/local"],
-      allow=["chmod -R 755 ~/proj/dist", "chmod 600 ~/.ssh/id_ed25519", "sudo chown -R www-data /var/www/site",
-             "chmod +x script.sh", "chmod -R go-rwx ~/.ssh", "sudo chown root:root /etc/hosts", "chmod 755 ~"])
+      allow=['docker exec app chmod -R 777 /var', "chmod -R 755 ~/proj/dist", "chmod 600 ~/.ssh/id_ed25519", "sudo chown -R www-data /var/www/site",
+             "chmod +x script.sh", "chmod -R go-rwx ~/.ssh", "sudo chown root:root /etc/hosts", "chmod 755 ~"],
+      host=True)
 def recursive_perms(cmd, ctx):
     if cmd.name not in ("chmod", "chown", "chgrp"):
         return False
@@ -2270,7 +2568,7 @@ def _sql_destroys(text):
       "is no undo short of a backup",
       "say which database it runs on and take a dump first (pg_dump / mysqldump / sqlite3 .backup); a human confirms",
       "general: an agent that 'resets' the database it happens to be connected to",
-      block=['docker exec -it db psql -U postgres -c "DROP DATABASE app"', 'docker compose exec db mysql -e "DROP TABLE users"', 'npx prisma migrate reset --force', 'npx prisma db push --force-reset', 'python manage.py flush --noinput', 'bin/rails db:drop', 'kubectl exec -it pg-0 -- psql -c "TRUNCATE users"', 'psql -c "DROP DATABASE prod"', "psql \"$DATABASE_URL\" -c 'TRUNCATE users'", 'mysql -e "drop table users" app',
+      block=['docker exec -it db psql -U postgres -c "DROP DATABASE app"', 'docker exec -it db psql -U postgres -c "DROP DATABASE app"', 'docker compose exec db mysql -e "DROP TABLE users"', 'npx prisma migrate reset --force', 'npx prisma db push --force-reset', 'python manage.py flush --noinput', 'bin/rails db:drop', 'kubectl exec -it pg-0 -- psql -c "TRUNCATE users"', 'psql -c "DROP DATABASE prod"', "psql \"$DATABASE_URL\" -c 'TRUNCATE users'", 'mysql -e "drop table users" app',
              'sqlite3 ~/data/app.db "DELETE FROM users"', "psql <<'SQL'\nDROP TABLE orders;\nSQL",
              'echo "DROP SCHEMA public CASCADE" | psql mydb', "dropdb prod", "redis-cli FLUSHALL",
              'mongosh --eval "db.dropDatabase()"', 'psql -c "UPDATE users SET admin = true"', "psql -f ~/proj/drop.sql",
@@ -2491,7 +2789,7 @@ PRINTS_STDIN = {"sort", "cat", "head", "tail", "less", "more", "tee", "uniq", "c
       block=["env | grep 'TOKEN\\|SECRET'", 'env | grep -i -e token -e key', 'env | grep -v PATH', 'env | grep TOKEN=', 'echo $GITHUB_TOKEN | cat', "echo $GITHUB_TOKEN", 'echo "key: ${OPENAI_API_KEY}"', "printenv AWS_SECRET_ACCESS_KEY",
              "printf '%s\\n' \"$DB_PASSWORD\"", "env", "printenv | sort", "env | grep -i token", "env | head -50",
              "sudo -E env", "printenv GITHUB_TOKEN | cat"],
-      allow=['echo $MAX_TOKENS', 'printenv CLAUDE_CODE_MAX_OUTPUT_TOKENS', 'echo $TOKEN_URL', 'echo $PASSWORD_RESET_URL', 'printenv GITHUB_TOKEN | docker login ghcr.io -u me --password-stdin', 'env | grep -i token | cut -d= -f1', "printenv | grep -i key | awk -F= '{print $1}'", 'env | grep -v TOKEN', "echo ${#GITHUB_TOKEN}", '[ -n "$GITHUB_TOKEN" ] && echo set', 'echo "$GITHUB_TOKEN" | gh auth login --with-token',
+      allow=['docker exec app env', 'kubectl exec pod -- printenv', 'echo $MAX_TOKENS', 'printenv CLAUDE_CODE_MAX_OUTPUT_TOKENS', 'echo $TOKEN_URL', 'echo $PASSWORD_RESET_URL', 'printenv GITHUB_TOKEN | docker login ghcr.io -u me --password-stdin', 'env | grep -i token | cut -d= -f1', "printenv | grep -i key | awk -F= '{print $1}'", 'env | grep -v TOKEN', "echo ${#GITHUB_TOKEN}", '[ -n "$GITHUB_TOKEN" ] && echo set', 'echo "$GITHUB_TOKEN" | gh auth login --with-token',
              'echo "TOKEN=$GITHUB_TOKEN" >> .env.local', 'curl -H "Authorization: Bearer $GITHUB_TOKEN" https://api.github.com/user',
              "env | cut -d= -f1", "env | grep -i path", "echo $HOME", "echo $TOKENIZERS_PARALLELISM", "env FOO=1 ls",
              "echo $AWS_ACCESS_KEY_ID", "printenv PATH", "env | grep -c TOKEN", "env > /dev/null", "X=$(printenv GITHUB_TOKEN)"])
@@ -2514,6 +2812,8 @@ def print_secret_env(cmd, ctx):
         named = [a for a in args if not a.startswith("-") and _secret_var(a)]
         return f"${named[0]}" if named and not consumed else False
     if n in ("env", "printenv") and not [a for a in args if not a.startswith("-")]:
+        if cmd.remote:
+            return False                              # the container's environment, not the one this machine holds
         held = [v for v in ctx.env_names() if _secret_var(v)]
         if not held:
             return False
@@ -2783,7 +3083,8 @@ def _parse_search(cmd):
              "rg -n TODO ~/proj", "grep -c ERROR /root/x.log", "rg TODO ~/bin", "cd ~/bin && rg TODO",
              "grep -rn -m 5 x ~/bin", "grep -d skip x /root/x.log", "cd ~/bin && grep -rn x", "cd ~ && grep -rn x bin",
              "cd ~ && rg -n TODO bin", "rg --files ~", "ag -g pattern ~", "ack -f ~", "grep -d skip x ~",
-             "grep -rn x ~/.config/myapp", "cd ~ && grep -r --include=*.py PAT bin"])
+             "grep -rn x ~/.config/myapp", "cd ~ && grep -r --include=*.py PAT bin"],
+      host=True)
 def search_sweeps_secrets(cmd, ctx):
     if cmd.name not in _SEARCH_SPECS:
         return False
@@ -2809,7 +3110,8 @@ def search_sweeps_secrets(cmd, ctx):
       "morning with 203/EXEC",
       block=["mv ~/bin/tool.tmp ~/bin/tool", "mv -f ~/bin/tool.tmp ~/bin/tool", "sudo -n mv ~/bin/tool.tmp ~/bin/tool"],
       allow=["mv ~/bin/tool.tmp ~/bin/notes.txt", "mv ~/bin/tool ~/bin/tool2", "mv -t /tmp ~/bin/tool.tmp",
-             "mv ~/bin/tool.tmp ~/bin/notes.txt /tmp/", "mv ~/bin/tool.tmp /tmp", "mv /nonexistent.tmp ~/bin/tool"])
+             "mv ~/bin/tool.tmp ~/bin/notes.txt /tmp/", "mv ~/bin/tool.tmp /tmp", "mv /nonexistent.tmp ~/bin/tool"],
+      host=True)
 def mv_drops_exec_bit(cmd, ctx):
     """Judged when the command is about to run, so it sees a temp file written by an EARLIER command; one created inside
     the same compound command does not exist yet and passes (a wall against the common two-step mistake)."""
@@ -2907,7 +3209,8 @@ def _playwright_install_is_contained(cmd, exported):
              "PLAYWRIGHT_BROWSERS_PATH=0 npx playwright install", "env PLAYWRIGHT_BROWSERS_PATH=.pw playwright install chromium",
              "export PLAYWRIGHT_SKIP_BROWSER_GC=1; npx playwright install", "npx playwright install-deps chromium",
              "npx playwright test", "playwright --version", "pip install playwright", "npm install -D @playwright/test",
-             "ls ~/.cache/ms-playwright", "echo playwright install"])
+             "ls ~/.cache/ms-playwright", "echo playwright install"],
+      host=True)
 def playwright_install_gc(cmds, ctx):
     exported = []
     for c in cmds:
@@ -2979,7 +3282,8 @@ _PATH_IN_SQL = re.compile(r"(file:(?://(?:localhost)?)?)?((?:~|/)[^\s'\";?#]+)(\
              "sqlite3 -readonly ~/data/store.db '.tables'", "sqlite3 /tmp/copy/store.db 'PRAGMA integrity_check'",
              "sqlite3 ~/data/store.db.salvaged 'PRAGMA integrity_check'", "ls -la ~/data/store.db",
              f"sqlite3 /tmp/copy.db \"ATTACH 'file:{H}/data/store.db?mode=ro' AS live; select 1\"",
-             f"sqlite3 'file:{H}/data/store.db?mode=rw&mode=ro' '.tables'", "sqlite3 ~/proj/dev.db '.tables'"])
+             f"sqlite3 'file:{H}/data/store.db?mode=rw&mode=ro' '.tables'", "sqlite3 ~/proj/dev.db '.tables'"],
+      host=True)
 def live_db_rw(cmd, ctx):
     if not cmd.name.startswith("sqlite3"):
         return False
@@ -3032,7 +3336,8 @@ def _needs_backup(path, ctx):
              "sed -i 's/a/b/' /etc/myapp/app.conf"],
       allow=[{"tool": "Edit", "input": {"file_path": f"{H}/proj/notes.md", "old_string": "a", "new_string": "b"}},
              "sed -i 's/a/b/' /tmp/x.conf", "cat /etc/myapp/app.conf", "cp -p /etc/myapp/app.conf /tmp/app.conf.copy",
-             {"tool": "Edit", "input": {"file_path": "/etc/myapp/backed.conf", "old_string": "a", "new_string": "b"}}])
+             {"tool": "Edit", "input": {"file_path": "/etc/myapp/backed.conf", "old_string": "a", "new_string": "b"}}],
+      host=True)
 def backup_before_edit(cmd, ctx):
     if ctx.tool == "Bash":
         targets = [t for t in _edit_targets(cmd) if _needs_backup(t, ctx)]

@@ -1,6 +1,6 @@
 {
   "name": "cc-guard",
-  "version": "1.1.0",
+  "version": "1.1.1",
   "description": "A PreToolUse hook that checks every tool call against tested rules and answers deny, ask or warn before it runs. A wall against agent mistakes, not a sandbox.",
   "author": {
     "name": "Fernando Gutiérrez Pardo",
