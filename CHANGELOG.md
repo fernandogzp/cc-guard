@@ -1,5 +1,11 @@
 # Changelog
 
+## 1.1.2
+
+### Fixed
+
+- `secret-in-argv` no longer denies `--secret NAME` (gcloud secrets, docker build --secret): the flag takes a name, not a value.
+
 ## 1.1.1
 
 Closes the five gaps listed under "Known gaps" in 1.1.0.

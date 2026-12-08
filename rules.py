@@ -654,7 +654,8 @@ def sudo_user_cli(cmd, ctx):
     return cmd.sudo and _names(ctx, "no_sudo_programs").get(cmd.name)
 
 
-SECRET_FLAGS = ("--token", "--password", "--passwd", "--secret", "--api-key", "--apikey", "--access-token", "--auth-token")
+# bare `--secret` is not here: it takes a NAME or a reference (gcloud secrets ... --secret db-password, docker build --secret id=x,src=f)
+SECRET_FLAGS = ("--token", "--password", "--passwd", "--api-key", "--apikey", "--access-token", "--auth-token")
 # the mysql family: `-pSECRET` / `--password=SECRET` carry the password; a bare `-p` or `--password` prompts for it
 MYSQL_CLIENTS = {"mysql", "mysqldump", "mysqladmin", "mysqlimport", "mysqlcheck", "mysqlshow", "mysqlbinlog", "mysqlpump",
                  "mariadb", "mariadb-dump", "mariadb-admin", "mariadb-import", "mariadb-check", "mariadb-show",
@@ -751,7 +752,7 @@ def _mysql_password(args):
       "pass it through the environment or a file the program reads (--password-stdin, --token-file, mysql --defaults-extra-file, "
       "curl --netrc / -K, MYSQL_PWD, PGPASSFILE), set in-process; omit the password to be prompted",
       "standing rule on the author's machine: secrets stay out of argv",
-      block=["myapp cron list --token abc123", "myapp call health --token=abc",
+      block=["myapp cron list --token abc123", "myapp call health --token=abc", "mytool --password=hunter2",
              "docker login -u me --password hunter2 registry.example", "mytool --api-key=$KEY sync",
              "mysql -u root -phunter2 mydb", "mysql --user=root --password=hunter2 mydb", "mariadb -uroot -pX -e 'select 1'",
              "mysqldump -u root -phunter2 mydb > /tmp/x.sql", "docker exec db mysql -uroot -phunter2 -e 'show databases'",
@@ -766,6 +767,9 @@ def _mysql_password(args):
              "docker run -e DB=postgres://u:p@h/x img"],
       allow=["myapp cron list", "myapp cron add --help", "docker login -u me --password-stdin registry.example",
              "grep -rn -- --token src/", "rg -e --password docs/", "mytool --token-file /run/secrets/t sync",
+             "gcloud secrets versions access latest --secret db-password", "gcloud secrets versions disable 1 --secret db-password",
+             "gcloud secrets versions destroy 1 --secret db-password", "docker build --secret id=npm,src=$HOME/.npmrc .",
+             "gh secret set NAME",
              "mytool sync -- --token literal-operand",
              "mysql -p -u root mydb", "mysql -u root -p mydb", "mysql --user=root --password mydb", "mariadb -p",
              "mysql -uroot -P 3306 -h 127.0.0.1 -e 'select -pfoo'", "mysqldump -u root -p --single-transaction mydb",

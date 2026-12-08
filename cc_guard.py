@@ -31,7 +31,7 @@ import re
 import sys
 import time
 
-__version__ = "1.1.1"
+__version__ = "1.1.2"
 
 HOME = os.path.expanduser("~")
 STATE_DIR = os.environ.get("CC_GUARD_STATE", os.path.join(HOME, ".local", "state", "cc-guard"))
