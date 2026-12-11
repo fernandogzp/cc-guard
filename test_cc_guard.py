@@ -118,6 +118,17 @@ class Parser(unittest.TestCase):
         self.assertEqual([c.name for c in cmds], ["pkill"])
         self.assertIn("nice", cmds[0].wrappers)
 
+    def test_expanded_program_word_is_split(self):
+        # bash word-splits an unquoted `$X` in the program position: the program is the value's first word
+        self.assertEqual(G.parse('X="rm -rf"; $X /tmp/x', H)[-1].argv, ["rm", "-rf", "/tmp/x"])
+        c = G.parse('J="nice -n 5"; $J ls /tmp', H)[-1]
+        self.assertEqual(c.argv, ["ls", "/tmp"])
+        self.assertIn("nice", c.wrappers)
+        self.assertEqual([x.name for x in G.parse('J="firejail --quiet"; $J bash -c \'ls /tmp | head\'', H)], ["ls", "head"])
+        self.assertEqual(G.parse('for c in "nice -n 5 ls"; do $c /tmp; done', H)[-1].argv, ["ls", "/tmp"])
+        self.assertEqual(G.parse('A="a b"; echo $A', H)[-1].argv, ["echo", "a b"])                  # arguments: one word
+        self.assertEqual(G.parse('"/opt/my tools/run" /tmp', H)[-1].argv, ["/opt/my tools/run", "/tmp"])  # quoted name
+
     def test_cd_and_vars(self):
         c = G.parse("D=~/.cache; cd /tmp && cd sub; rm -rf $D/x", H)[-1]
         self.assertEqual(c.cwd, "/tmp/sub")

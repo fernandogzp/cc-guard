@@ -31,7 +31,7 @@ import re
 import sys
 import time
 
-__version__ = "1.1.2"
+__version__ = "1.1.3"
 
 HOME = os.path.expanduser("~")
 STATE_DIR = os.environ.get("CC_GUARD_STATE", os.path.join(HOME, ".local", "state", "cc-guard"))
@@ -508,6 +508,13 @@ def unwrap(words, cwd, vars_, depth):
     while i < len(words):
         while i < len(words) and ASSIGN_RE.match(words[i]):
             i += 1
+        if i < len(words) and re.search(r"\s", words[i]) and any(
+                v == words[i] or (isinstance(v, list) and words[i] in v) for v in vars_.values()):
+            # `X="rm -rf"; $X dir`: bash word-splits an unquoted expansion in the program position, so the program is the
+            # first word of the value, not the whole value. Only a word that IS a variable's value, so a quoted name with a
+            # space ("/opt/my tools/run") stays one program; and only the program word, never the arguments.
+            words = words[:i] + words[i].split() + words[i + 1:]
+            continue
         if i >= len(words):
             break
         w0 = os.path.basename(words[i])

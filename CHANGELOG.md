@@ -1,5 +1,15 @@
 # Changelog
 
+## 1.1.3
+
+### Fixed
+
+- A command kept in a variable is judged as the command it runs: `X="rm -rf"; $X ~/.ssh` and
+  `G="git push --force"; $G origin main` passed unjudged, because the whole value was read as one program name. Bash
+  word-splits an unquoted expansion in the program position, so the guard now does too, for a word that is a
+  variable's value. Wrappers held in a variable (`J="firejail --quiet"; $J bash -c '...'`) are unwrapped as usual.
+  Arguments are not split, and a quoted program name with a space stays one word.
+
 ## 1.1.2
 
 ### Fixed
