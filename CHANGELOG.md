@@ -1,5 +1,29 @@
 # Changelog
 
+## 1.1.4
+
+### Fixed
+
+- `guard-switch` sees where a reader's output goes. `rm -rf $(ls -d ~/.config/cc-guard)`,
+  `ls -d ~/.claude/settings.json | xargs rm -f`, `x=$(ls -d ~/.local/lib/cc-guard); rm -rf $x`,
+  `find ~/.local -type f | while read f; do rm -f "$f"; done` and `ls ... | sh` passed: the paths were printed by a
+  reader and became another command's arguments, so the rm never showed its target. A reader (`ls`, `cat`, `grep`,
+  `echo`, `printf`, a `find` with no action...) is exempt while its output stays text: the terminal, or a pipe through
+  filters (`sort`, `head`, `wc`, `jq`, `sed`/`awk` in a form that cannot run or write anything). When a reader that
+  prints PATHS (`ls`, `find`, `echo`, `realpath`, `grep -l`/`-r`...) names the guard's files and its output feeds xargs,
+  a loop, a shell or a `$(...)` taken by something other than a printer or reader, an unattended session is refused.
+  Content passes (`cat ~/.claude/settings.json | python3 -c ...`), and a find is judged by the directories it starts
+  from, not by its `-path` patterns. Known cost: a `while read` loop over `find ~/.local ...` is refused unattended
+  even when the loop only reads (1 command in a replay of 40,958).
+- `guard-switch` no longer asks on `find ~/.config/cc-guard -type f | sort` or `echo ~/.config/cc-guard`: a `find` with no
+  action (no `-delete`, `-exec`, `-ok`, `-fprint`, `-fls`) and `echo`/`printf` only print.
+
+### Added
+
+- `test-pipe-then-commit` (deny): a test suite piped into another command (`pytest -q | tail -1`), then `git commit` or
+  `git push` in the same command, without `set -o pipefail` or a `PIPESTATUS` check. The pipeline's status is `tail`'s,
+  so the commit goes ahead when the tests fail.
+
 ## 1.1.3
 
 ### Fixed

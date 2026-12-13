@@ -31,7 +31,7 @@ import re
 import sys
 import time
 
-__version__ = "1.1.3"
+__version__ = "1.1.4"
 
 HOME = os.path.expanduser("~")
 STATE_DIR = os.environ.get("CC_GUARD_STATE", os.path.join(HOME, ".local", "state", "cc-guard"))
@@ -390,6 +390,8 @@ class Cmd:
         self.piped_from = piped_from      # the Cmd whose stdout feeds this one, if any
         self.piped_to = None              # the Cmd this one's stdout feeds, if any
         self.captured = False             # inside $(...) / `...`: stdout becomes a word, not output
+        self.consumers = []               # when captured: the commands whose words hold that $(...) or <(...)
+        self.piped_opaque = False         # the next pipe stage is code the parser did not expose: ( ... ), sh -c '...'
         self.heredocs = []                # bodies of the heredocs this command reads (<<EOF ... EOF)
         self.xtrace = False               # runs in a shell started with -x (bash -xc '...'): every line is echoed
         self.in_exec = False              # written inside the string of `docker exec c sh -c '...'`: it runs in the container
@@ -773,6 +775,8 @@ def parse(command: str, cwd: str, vars_=None, depth=0, bodies=None):
                 if pipe_pending and prev_cmd is not None:
                     prev_cmd.piped_to = this
                 out.append(this)
+        if this is None and pipe_pending and prev_cmd is not None:
+            prev_cmd.piped_opaque = True              # its output goes into code that is not the next parsed stage
         prev_cmd = this
         pipe_pending = op in ("|", "|&")
 
@@ -795,9 +799,13 @@ def parse(command: str, cwd: str, vars_=None, depth=0, bodies=None):
             close(val)
         k += 1
     close(None)
+    subst = ("$(...)", "<(...)", ">(...)")        # the placeholders the tokenizer leaves for command / process substitution
+    users = [c for c in out if any(k in w for w in c.argv for k in subst) or any(k in (t or "") for _, t in c.redirs for k in subst)]
     for sub in subs:
         for c in parse(sub, cwd, dict(vars_), depth + 1, bodies):
-            c.captured = True                     # its stdout feeds a word, not the terminal
+            if not c.captured:
+                c.captured = True                 # its stdout feeds a word, not the terminal
+                c.consumers = users               # ...of these commands (those whose words hold the substitution); [] = unclear
             out.append(c)
     return out
 

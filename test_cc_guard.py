@@ -118,6 +118,15 @@ class Parser(unittest.TestCase):
         self.assertEqual([c.name for c in cmds], ["pkill"])
         self.assertIn("nice", cmds[0].wrappers)
 
+    def test_where_output_goes(self):
+        # 1.1.4: a captured command knows who takes its words; a pipe into unparsed code is marked
+        rm, ls = G.parse("rm -rf $(ls -d /tmp/x)", H)
+        self.assertTrue(ls.captured)
+        self.assertEqual([u.name for u in ls.consumers], ["rm"])
+        first = G.parse("ls /tmp | ( xargs rm )", H)[0]
+        self.assertTrue(first.piped_opaque)
+        self.assertFalse(G.parse("ls /tmp | sort", H)[0].piped_opaque)
+
     def test_expanded_program_word_is_split(self):
         # bash word-splits an unquoted `$X` in the program position: the program is the value's first word
         self.assertEqual(G.parse('X="rm -rf"; $X /tmp/x', H)[-1].argv, ["rm", "-rf", "/tmp/x"])

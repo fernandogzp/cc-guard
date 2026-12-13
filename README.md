@@ -71,7 +71,7 @@ The `git reset --hard` command was blocked, so I did not run it and the repo is 
 The block came from the cc-guard `git-discard-work` rule, which asks before discarding uncommitted work. This session is unattended, so the ask was turned into a denial. The rule says `a.txt` has an uncommitted change that would be destroyed. It suggests saving the work first with `git stash push -u` or a WIP commit, but I didn't do that, since working around the block is for a human to decide.
 ```
 
-All 56 rules, with what each stops and an example: [docs/RULES.md](docs/RULES.md).
+All 57 rules, with what each stops and an example: [docs/RULES.md](docs/RULES.md).
 
 ### How often it fires on real work
 
@@ -168,7 +168,7 @@ must not:
 
 ```
 $ python3 cc_guard.py test
-cc-guard test: 1031/1031 examples ok, 56 rules, 0 failure(s)
+cc-guard test: 1068/1068 examples ok, 57 rules, 0 failure(s)
 ```
 
 The unit tests cover the hook's input and output, the parser, the config, rules of your own, a real
@@ -177,10 +177,10 @@ git repository for the work-tree probe, and the two companions:
 ```
 $ python3 -m unittest -q test_cc_guard
 ----------------------------------------------------------------------
-Ran 63 tests in 26.680s
+Ran 64 tests in 26.680s
 
 OK
-cc-guard test: 1031/1031 examples ok, 56 rules, 0 failure(s)
+cc-guard test: 1068/1068 examples ok, 57 rules, 0 failure(s)
 ```
 
 `check` shows what the hook would say about one command. A denied or asked command exits with code 3:
@@ -233,7 +233,7 @@ Every decision is logged by rule id. The command itself is not logged, only a ha
 
 ```
 $ python3 cc_guard.py status
-cc-guard 1.1.3, last 1 day(s): on; 56 rules (0 off, 1 changed); hook errors (failed open): 0
+cc-guard 1.1.4, last 1 day(s): on; 57 rules (0 off, 1 changed); hook errors (failed open): 0
       1  deny  attended   pkill-pgrep-f
 ```
 
@@ -272,8 +272,8 @@ This run used a throwaway home directory, to show what it does:
 $ HOME=/tmp/ccg-demo/fake-home ./install.sh
 
 OK
-cc-guard test: 1031/1031 examples ok, 56 rules, 0 failure(s)
-cc-guard test: 1031/1031 examples ok, 56 rules, 0 failure(s)
+cc-guard test: 1068/1068 examples ok, 57 rules, 0 failure(s)
+cc-guard test: 1068/1068 examples ok, 57 rules, 0 failure(s)
 installed b212aa1 2026-12-07T16:12:43Z -> /tmp/ccg-demo/fake-home/.local/lib/cc-guard
 $ ls /tmp/ccg-demo/fake-home/.local/lib/cc-guard /tmp/ccg-demo/fake-home/.local/bin
 /tmp/ccg-demo/fake-home/.local/bin:
@@ -452,7 +452,7 @@ A key of the wrong type, an unknown key or an unknown rule name is dropped and r
 
 ## The rules
 
-[docs/RULES.md](docs/RULES.md) is the full table: 56 rules, what each stops, an example it blocks, and
+[docs/RULES.md](docs/RULES.md) is the full table: 57 rules, what each stops, an example it blocks, and
 the config key for the ones that need one. It is generated from `rules.py` (`cc-guard rules --md`) and a
 test fails when it is stale. `cc-guard rules` prints the list with your own changes applied, and
 `cc-guard explain <rule>` prints one rule with its reason, its fix and its examples.

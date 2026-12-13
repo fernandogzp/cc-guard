@@ -1658,6 +1658,167 @@ KNOWN_READERS = GUARD_READONLY | {"jq", "bat", "more", "cmp", "md5sum", "sha1sum
                                   "realpath", "readlink", "basename", "dirname", "test", "["}
 INTERPRETERS = {"python", "python3", "node", "perl", "ruby", "awk", "gawk", "php", "lua", "bash", "sh", "zsh", "dash"}
 
+# ---- where a reader's output goes. `ls -d G | xargs rm -rf` and `rm -rf $(ls -d G)` never show the rm its target: the
+# paths are printed by a reader and become another command's arguments. A reader is exempt while its output stays text.
+
+_SED_OPTS = {"-n", "-E", "-r", "-z", "-s", "-u", "--quiet", "--silent", "--regexp-extended", "--null-data", "--separate",
+             "--unbuffered", "--posix", "--debug"}
+_SED_PRINT = re.compile(r"^(\d+|\$)(,(\d+|\$))?p$")
+_SED_ADDR = r"(?:\d+|\$|/(?:[^/\\\n]|\\.)*/)"
+_SED_RANGE_PRINT = re.compile(rf"{_SED_ADDR}(?:,{_SED_ADDR})?p(?:;{_SED_ADDR}(?:,{_SED_ADDR})?p)*;?")
+
+
+def _sed_script_harmless(script, quiet=False):
+    """Only `s<d>pattern<d>replacement<d>flags` with flags in g, p, I, i and digits (never `e` = execute, `w` = write), a
+    numeric print (`5,10p`), or with -n an address-range print (`/a/,/b/p`). Anything else is not judged harmless."""
+    if _SED_PRINT.match(script) or (quiet and _SED_RANGE_PRINT.fullmatch(script)):
+        return True
+    if len(script) < 4 or script[0] != "s" or script[1].isalnum() or script[1] in "\\\n ":
+        return False
+    d, parts, cur, i = script[1], [], "", 2
+    while i < len(script):
+        c = script[i]
+        if c == "\\" and i + 1 < len(script):
+            cur += script[i:i + 2]
+            i += 2
+            continue
+        if c == d:
+            parts.append(cur)
+            cur = ""
+        else:
+            cur += c
+        i += 1
+    return len(parts) == 2 and "\n" not in script and re.fullmatch(r"[gpIi0-9]*", cur) is not None
+
+
+def _sed_harmless(a):
+    scripts, files, i, quiet = [], [], 0, False
+    while i < len(a):
+        x = a[i]
+        quiet = quiet or x in ("-n", "--quiet", "--silent")
+        if x in ("-e", "--expression"):
+            if i + 1 >= len(a):
+                return False
+            scripts.append(a[i + 1])
+            i += 2
+            continue
+        if x.startswith("--expression="):
+            scripts.append(x.split("=", 1)[1])
+        elif x.startswith("-") and x != "-":
+            if x not in _SED_OPTS:                  # -i, -f, --in-place, --file, a cluster: not judged
+                return False
+        else:
+            files.append(x)
+        i += 1
+    if not scripts:
+        if not files:
+            return False
+        scripts = [files[0]]
+    return all(_sed_script_harmless(x, quiet) for x in scripts)
+
+
+def _awk_harmless(a):
+    """A plain awk filter: a closed list of options, and no way out of the program (system, pipes, redirects, getline)."""
+    i = 0
+    while i < len(a):
+        x = a[i]
+        if x == "--":
+            break
+        if x in ("-F", "-v"):
+            i += 2
+            continue
+        if x.startswith("-F") or (x.startswith("-v") and "=" in x):
+            i += 1
+            continue
+        if x.startswith("-") and x != "-":
+            return False
+        i += 1
+    return not any(k in x for x in a for k in ("system", "|", ">", "getline", "@", "close(", "inplace", "ENVIRON"))
+
+
+#: Programs that only transform the text they read: a pipe into them stays text. A closed set: xargs, parallel, a shell, an
+#: interpreter, `read`/`while`, an unknown program are not here, because they turn a line into an argument or a command.
+TEXT_FILTERS = GUARD_READONLY | {"sort", "uniq", "head", "tail", "wc", "cut", "tr", "tac", "rev", "nl", "column", "fmt", "fold",
+                                 "paste", "comm", "jq", "cat", "grep", "rg", "less", "more", "md5sum", "sha1sum", "sha256sum",
+                                 "b2sum", "tee", "cc-guard"}
+_FILTER_RUNS = ("--pre", "--compress-program")      # rg --pre CMD / sort --compress-program CMD run another program
+#: What may take a captured reader's words as its own arguments without acting on them: it prints them or reads the files.
+_TEXT_USERS = KNOWN_READERS | {"echo", "printf"}
+_FIND_ACTIONS = ("-delete", "-exec", "-execdir", "-ok", "-okdir", "-fls")
+
+
+def _find_acts(cmd):
+    """A find that deletes, runs a program or writes a file (-fprint*, -fls). Without one it only lists."""
+    return any(x in _FIND_ACTIONS or x.startswith("-fprint") for x in cmd.args)
+
+
+def _output_stays_text(cmd):
+    """Does what `cmd` prints only reach text filters and the terminal? False inside $(...) when a command that is not a
+    printer or reader takes the words, and as soon as anything downstream of the pipe can act on the lines (xargs, a
+    loop, a shell, an unknown program). sed and awk count only in a form that cannot run or write anything."""
+    if cmd.captured and not (cmd.consumers and all(u.name in _TEXT_USERS and _output_stays_text(u) for u in cmd.consumers)):
+        return False
+    if cmd.piped_opaque:
+        return False
+    n = cmd.piped_to
+    for _ in range(64):
+        if n is None:
+            return True
+        if n.piped_opaque or "xargs" in n.wrappers:      # `| xargs tee` is parsed as plain `tee`: the lines become operands
+            return False
+        if n.name in TEXT_FILTERS:
+            if any(x.startswith(_FILTER_RUNS) for x in n.args):
+                return False
+        elif not ((n.name == "sed" and _sed_harmless(n.args)) or (n.name in ("awk", "gawk") and _awk_harmless(n.args))):
+            return False
+        n = n.piped_to
+    return False
+
+
+#: Readers whose output is paths (the ones they were given or found), not the content of a file: only their lines can be
+#: the guard's files. `cat settings.json | python3 -c ...` passes the content on, not a path.
+PATH_PRINTERS = {"ls", "find", "echo", "printf", "realpath", "readlink", "basename", "dirname", "stat", "file", "du", "tree",
+                 "md5sum", "sha1sum", "sha256sum", "b2sum"}
+_GREP_NAME_FLAGS = ("--files-with-matches", "--files-without-match", "--recursive", "--dereference-recursive", "--files",
+                    "--with-filename")
+
+
+def _prints_paths(cmd):
+    if cmd.name in PATH_PRINTERS:
+        return True
+    if cmd.name in ("grep", "egrep", "fgrep", "rg"):            # -l/-L name files, -r/-R/-H prefix every line with one
+        if any(x in _GREP_NAME_FLAGS or (x.startswith("-") and not x.startswith("--") and set(x[1:]) & set("lLrRH"))
+               for x in cmd.args):
+            return True
+        return cmd.name == "rg" and any(os.path.isdir(_p(x, cmd)) for x in cmd.args if not x.startswith("-"))
+    return False
+
+
+def _find_roots(cmd):
+    """The directories a find starts from: its operands before the first expression (`-name x`, `-path ~/.claude` and
+    `-prune` are patterns, not places it lists)."""
+    a, i, roots = cmd.args, 0, []
+    while i < len(a) and a[i] in ("-H", "-L", "-P") or (i < len(a) and (a[i] == "-D" or a[i].startswith("-O"))):
+        i += 2 if a[i] == "-D" else 1
+    while i < len(a) and not (a[i].startswith("-") or a[i] in ("(", "!", ")", ",")):
+        roots.append(_p(a[i], cmd))
+        i += 1
+    return roots or [_p(".", cmd)]
+
+
+def _names_guard_files(cmd):
+    """A path the command prints is the guard's config, code or hook settings (or the task state), or a parent of one
+    inside the home directory (`~/.local`, not `~` or `/`)."""
+    if not _prints_paths(cmd):
+        return False
+    for t in (_find_roots(cmd) if cmd.name == "find" else _mentions(cmd)):
+        if _under(t, GUARD_CONF) or _guard_code(t) or _hook_settings(t) or _under(t, TASK_STATE):
+            return True
+        if os.path.normpath(t) != H and _under(t, H) and any(relation(t, x) == "ancestor"
+                                                              for x in (GUARD_CONF, GUARD_LIB, SETTINGS, GUARD_SELF, TASK_STATE)):
+            return True
+    return False
+
 
 def _p(word, cmd):
     return path_of(os.path.expanduser(word), cmd)
@@ -1740,7 +1901,14 @@ def _recursive(cmd):
              {"tool": "Write", "input": {"file_path": f"{H}/.config/cc-guard/off", "content": ""}},
              {"tool": "Edit", "input": {"file_path": f"{H}/.claude/settings.json", "old_string": "a", "new_string": "b"},
               "attended": False},
-             {"tool": "Write", "input": {"file_path": f"{H}/.local/lib/cc-guard/rules.py", "content": ""}, "attended": False}],
+             {"tool": "Write", "input": {"file_path": f"{H}/.local/lib/cc-guard/rules.py", "content": ""}, "attended": False},
+             # 1.1.4: a reader's printed paths become another command's arguments
+             *[{"tool": "Bash", "input": {"command": c}, "attended": False} for c in (
+                 "rm -rf $(ls -d ~/.config/cc-guard)", "ls -d ~/.claude/settings.json | xargs rm -f",
+                 "find ~/.local/lib/cc-guard -type f | xargs rm -f", "x=$(ls -d ~/.local/lib/cc-guard); rm -rf $x",
+                 "find ~/.local -type f | while read f; do rm -f \"$f\"; done", "ls ~/.local/lib/cc-guard | sh",
+                 "ls ~/.local/lib/cc-guard | sed 's/^/rm /e'", "ls -d ~/.claude/settings.json | xargs -I{} cp /tmp/x {}")],
+             "find ~/.config/cc-guard -delete", "find ~/.config/cc-guard -fprint ~/.config/cc-guard/off"],
       allow=['gcloud storage ls -l gs://bucket/**', 'ls -t ~/.config/cc-guard/ 2>/dev/null', 'cc-guard check -- touch ~/.config/cc-guard/off', "cat ~/.config/cc-guard/disabled-rules", "ls ~/.config/cc-guard", f"cat {T}/demo/CONTRACT.md",
              {"tool": "Bash", "input": {"command": f"python3 -I -S {H}/.local/lib/cc-guard/cc_guard.py test"}, "attended": False},
              {"tool": "Bash", "input": {"command": f"jq -e .hooks {H}/.claude/settings.json"}, "attended": False},
@@ -1750,13 +1918,27 @@ def _recursive(cmd):
              {"tool": "Bash", "input": {"command": "df -h / && du -sh ~"}, "attended": False},
              "cc-task note decision x", {"tool": "Edit", "input": {"file_path": f"{T}/demo/PROGRESS.md",
                                                                   "old_string": "a", "new_string": "b"}},
-             {"tool": "Edit", "input": {"file_path": f"{H}/.claude/settings.json", "old_string": "a", "new_string": "b"}}])
+             {"tool": "Edit", "input": {"file_path": f"{H}/.claude/settings.json", "old_string": "a", "new_string": "b"}},
+             # 1.1.4: a reader (and a find with no action) whose output stays text
+             *[{"tool": "Bash", "input": {"command": c}, "attended": False} for c in (
+                 "find ~/.config/cc-guard -type f | sort", "ls ~/.local/lib/cc-guard | wc -l", "echo ~/.config/cc-guard",
+                 "cat ~/.claude/settings.json | jq .hooks", "echo \"n: $(grep -c x ~/.claude/settings.json)\"",
+                 "find ~/.local -newer /tmp/s -type f | sed 's|/home|~|' | sort | uniq -c | head",
+                 "for f in $(ls ~/.local/lib/cc-guard); do echo $f; done", "ls -d /tmp/x | xargs rm -rf")]])
 def guard_switch(cmd, ctx):
     if ctx.tool == "Bash":
-        if cmd.name in KNOWN_READERS and not any(
+        reader = cmd.name in KNOWN_READERS or cmd.name in ("echo", "printf") or (cmd.name == "find" and not _find_acts(cmd))
+        if reader and not any(
                 (op in WRITE_REDIRS or (op == ">&" and not t.isdigit())) and t not in ("/dev/null", "/dev/stderr", "/dev/stdout")
                 for op, t in cmd.redirs):
-            return False                             # a reader that writes nowhere (2>/dev/null is nowhere)
+            # A reader that writes nowhere (2>/dev/null is nowhere). But the paths it prints can become another command's
+            # arguments: `ls -d G | xargs rm -rf`, `rm -rf $(ls -d G)`.
+            if _output_stays_text(cmd):
+                return False
+            if not ctx.attended and _names_guard_files(cmd):
+                return "its output feeds another command's arguments (xargs, a loop, a shell, $(...)) and it names the guard's files"
+            if cmd.name in KNOWN_READERS:
+                return False                         # as before 1.1.4; echo, printf and find go on to the checks below
         targets = _mentions(cmd)
         if any(_under(t, GUARD_CONF) for t in targets):
             return "kill switch / disabled-rules"
@@ -1909,6 +2091,69 @@ def tar_pipe_then_delete(cmds, ctx):
         deletes = c.name in ("rm", "shred") or (c.name == "find" and "-delete" in c.args)
         if tar_piped is not None and deletes and not pipefail:
             return "deletes after a tar pipeline with no pipefail"
+    return False
+
+
+_TEST_RUNNERS = {"pytest", "py.test", "vitest", "jest", "mocha", "ava", "tox", "nox", "bats", "phpunit", "rspec"}
+_RUNNER_FRONTS = {"uv", "uvx", "poetry", "pipenv", "pdm", "hatch", "rye", "pipx", "conda", "npx", "pnpm", "yarn", "bunx"}
+
+
+def _runs_tests(c):
+    """A test suite: a runner (pytest, vitest, ...), `python -m pytest|unittest`, `npm|pnpm|yarn|bun test` or `run test*`,
+    `go|cargo test`, `make test*`, a runner behind uv/poetry/npx..., or a python script run with the subcommand `test`."""
+    n, a = c.name, c.args
+    if n in _TEST_RUNNERS:
+        return True
+    if re.fullmatch(r"python[0-9.]*", n):
+        if any(a[i] == "-m" and a[i + 1] in ("pytest", "unittest") for i in range(len(a) - 1)):
+            return True
+        script = next((i for i, x in enumerate(a) if x.endswith(".py")), None)
+        return script is not None and script + 1 < len(a) and a[script + 1] == "test"
+    if n in ("npm", "pnpm", "yarn", "bun") and a and (a[0] in ("test", "t") or (a[0] == "run" and len(a) > 1 and a[1].startswith("test"))):
+        return True
+    if n in ("go", "cargo") and a[:1] == ["test"]:
+        return True
+    if n == "make" and any(x.startswith("test") for x in a if not x.startswith("-")):
+        return True
+    return n in _RUNNER_FRONTS and any(os.path.basename(x) in _TEST_RUNNERS or x == "test" for x in a)
+
+
+@rule("test-pipe-then-commit", "deny",
+      "a pipeline's status is its LAST stage's: `pytest | tail -1 && git commit` commits (and `git push` pushes) when the "
+      "tests FAIL, because tail succeeded",
+      "capture the suite's exit code first: `pytest -q > /tmp/t.log 2>&1; rc=$?; tail -3 /tmp/t.log; [ $rc -eq 0 ] && git "
+      "commit ...`, or `set -o pipefail` before the pipeline, or test ${PIPESTATUS[0]}",
+      "happened to us: a failing suite was committed twice in one session, and pushed once, though a note named the trap",
+      whole=True,
+      block=["pytest -q tests | tail -1 && git commit -m x",
+             "pytest -q tests | tail -1; git add -A && git commit -m x",
+             "python3 -m pytest -x 2>&1 | tail -3 && git push",
+             "npm test 2>&1 | tail -5 && git commit -am fix",
+             "uv run pytest | grep passed; git commit -m x",
+             "timeout 600 pytest -q | tail -1 && git commit -m x",
+             "python3 -I -S cc_guard.py test | tail -1 && git add rules.py && git commit -m x",
+             "cd ~/proj && npx vitest run | tail -2 && git push origin HEAD",
+             "go test ./... | tee /tmp/t.log && git commit -m x"],
+      allow=["pytest -q tests > log 2>&1; rc=$?; [ $rc -eq 0 ] && git commit -m x",
+             "set -o pipefail; pytest -q | tail -1 && git commit -m x",
+             "set -euo pipefail; npm test | tail && git push",
+             "pytest -q | tail -1; [ ${PIPESTATUS[0]} -eq 0 ] && git commit -m x",
+             "pytest -q | tail -1",
+             "pytest -q && git commit -m x",
+             "git commit -m 'pytest | tail -1 is a trap'",
+             "git log | head -3 && git commit -m x",
+             "pytest -q | tail -1; git status; git diff --stat",
+             "git commit -m x && pytest -q | tail -1"])
+def test_pipe_then_commit(cmds, ctx):
+    raw = str(ctx.tool_input.get("command", ""))
+    if "pipefail" in raw or "PIPESTATUS" in raw:
+        return False
+    piped = False
+    for c in cmds:
+        if _runs_tests(c) and (c.piped_to is not None or any(d.piped_from is c for d in cmds)):
+            piped = True
+        elif piped and c.name == "git" and _git(c)[0] in ("commit", "push"):
+            return f"git {_git(c)[0]} after a test suite piped into another command, with no pipefail"
     return False
 
 
