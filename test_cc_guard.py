@@ -646,6 +646,229 @@ class Engine11(Case):
         self.assertEqual(box.errors(), "")
 
 
+class Parser115(unittest.TestCase):
+    """1.1.5: shapes that were judged less strictly than their plain form (the plain form was refused, the wrapped one passed)."""
+
+    def cmds(self, s, cwd=H):
+        return G.parse(s, cwd)
+
+    def test_command_and_builtin_do_not_hide_cd_and_export(self):
+        for pre in ("", "command ", "builtin ", "\\", "command command ", "command -p ", "command -- "):
+            c = self.cmds(f"{pre}cd ~/data && rm -rf index")
+            self.assertEqual([x.name for x in c], ["rm"], pre)
+            self.assertEqual(c[0].cwd, H + "/data", pre)
+            self.assertEqual(self.cmds(f"{pre}pushd /tmp/d; ls")[0].cwd, "/tmp/d", pre)
+            for kw in ("export", "local", "declare", "readonly"):
+                self.assertEqual(self.cmds(f"{pre}{kw} D=~/x; rm -rf $D")[-1].args, ["-rf", H + "/x"], pre + kw)
+
+    def test_command_lookups_run_nothing(self):
+        for s in ("command -v cd /tmp", "command -V cd /tmp", "command -v rm", "command -v git"):
+            self.assertEqual(self.cmds(s), [], s)
+        c = self.cmds("command -v cd ~/data && rm -rf index")          # the lookup does not change directory
+        self.assertEqual([(x.name, x.cwd) for x in c], [("rm", H)])
+        self.assertEqual(self.cmds("command -v export; export D=/a; ls $D")[-1].args, ["/a"])
+
+    def test_command_in_front_of_a_program_is_still_stripped(self):
+        c = self.cmds("command rm -rf ~/data/index")[0]
+        self.assertEqual(c.argv, ["rm", "-rf", H + "/data/index"])
+        self.assertEqual(c.wrappers, ["command"])
+        self.assertEqual(self.cmds("builtin echo hi")[0].argv, ["echo", "hi"])
+
+    def test_env_chdir_forms(self):
+        for s in ("env -C /tmp/d rm x", "env --chdir /tmp/d rm x", "env --chdir=/tmp/d rm x", "env -C/tmp/d rm x",
+                  "env -i FOO=1 --chdir=/tmp/d rm x", "env -u A -C /tmp/d rm x"):
+            c = self.cmds(s)
+            self.assertEqual((c[0].name, c[0].cwd), ("rm", "/tmp/d"), s)
+        self.assertEqual(self.cmds("env --chdir=/tmp/d rm x", "/var")[0].argv, ["rm", "x"])
+
+    def test_a_heredoc_inside_a_shell_string_belongs_to_the_inner_parse(self):
+        inner = "cat <<EOF | sh\nrm -rf ~/data/index\nEOF"
+        want = self.cmds(inner)
+        self.assertEqual(sorted(x.name for x in want), ["cat", "rm", "sh"])
+        for outer in ("bash -c '%s'", 'sh -c "%s"', 'eval "%s"', "bash -lc '%s'", "sudo -n bash -c '%s'", "timeout 5 sh -c '%s'"):
+            got = self.cmds(outer % inner)
+            self.assertEqual(sorted(x.name for x in got), sorted(x.name for x in want), outer)
+            self.assertEqual([x.argv for x in got if x.name == "rm"], [["rm", "-rf", H + "/data/index"]], outer)
+        got = self.cmds("sh -c \"bash <<'EOF'\npkill -f x\nEOF\"")
+        self.assertEqual(sorted(x.name for x in got), ["bash", "pkill"])
+        self.assertEqual(self.cmds("bash -c 'cat <<EOF > /tmp/x\nrm -rf ~/data/index\nEOF'")[0].heredocs,
+                         ["rm -rf ~/data/index"])                       # a data heredoc in the string stays data
+        self.assertEqual([x.name for x in self.cmds("bash -c 'cat <<EOF > /tmp/x\nrm -rf ~/data/index\nEOF'")], ["cat"])
+
+    def test_a_quoted_shift_or_marker_opens_no_heredoc(self):
+        for s in ('echo "a << b"', "python3 -c 'x = 1 << 3'", "grep '<<EOF' file", 'git commit -m "use <<EOF"',
+                  "echo '<<EOF'", 'echo "$(echo "a<<b")"', "echo a \\<<EOF", 'echo hi # <<EOF', "echo $'it\\'s <<EOF'"):
+            c = [x for x in self.cmds(s + "\nrm -rf ~/data/index") if x.name == "rm"]
+            self.assertEqual([x.argv for x in c], [["rm", "-rf", H + "/data/index"]], s)
+            self.assertEqual(c[0].heredocs, [], s)
+        c = self.cmds("echo 'one\ntwo <<EOF\nthree'\nrm -rf /tmp/x\n")    # a quote spanning lines keeps its `<<` text too
+        self.assertEqual([x.name for x in c], ["echo", "rm"])
+
+    def test_real_heredocs_still_open_after_quoted_text(self):
+        c = self.cmds("echo \"it's\" 'x' && cat <<EOF\nrm -rf ~/data/index\nEOF\nls")
+        self.assertEqual([x.name for x in c], ["echo", "cat", "ls"])
+        self.assertEqual(c[1].heredocs, ["rm -rf ~/data/index"])
+        c = self.cmds('echo "$(cat <<EOF\nrm -rf x\nEOF\n)"\nls')               # inside $( ) in a string it is real
+        self.assertEqual(sorted(x.name for x in c), ["cat", "echo", "ls"])
+        c = self.cmds("cat <<'A' <<B\nrm -rf x\nA\nls\nB\npwd")
+        self.assertEqual([x.name for x in c], ["cat", "pwd"])
+
+    def test_sudo_timeout_fires_when_any_timeout_follows_a_sudo(self):
+        import rules as R
+        rule = next(r for r in R.RULES if r.id == "sudo-timeout")
+        ctx = G.Ctx(cwd="/tmp", fixtures={})
+        for s, hit in (("sudo timeout 10 ls", True), ("timeout 60 sudo timeout 10 ls", True),
+                       ("timeout 60 sudo -n nice timeout 10 ls", True), ("timeout 60 sudo -n ls", False),
+                       ("timeout 60 timeout 10 ls", False), ("sudo -n ls", False)):
+            c = self.cmds(s)[-1]
+            self.assertEqual(bool(rule.fn(c, ctx)), hit, (s, c.wrappers))
+
+    def test_path_helpers_never_raise_on_a_nul(self):
+        self.assertEqual(G.forms("/home/u/data\x00"), G.forms("/home/u/data"))
+        self.assertEqual(G.realpath("/tmp/a\x00b"), G.realpath("/tmp/ab"))
+        self.assertEqual(G._abspath("x\x00y", "/tmp"), "/tmp/xy")
+        self.assertEqual(G.relation("/home/u/data\x00", "/home/u/data"), "inside")
+        self.assertEqual(self.cmds("rm -rf ~/data/index\x00")[0].argv, ["rm", "-rf", H + "/data/index"])
+        self.assertEqual(self.cmds("rm -rf /tmp/a\x00b", "/tmp\x00")[0].argv, ["rm", "-rf", "/tmp/ab"])
+
+    def test_a_nul_anywhere_never_turns_a_verdict_into_a_pass(self):
+        """Every Bash block example of every rule, with a NUL in the middle and at the end, is judged exactly like the same
+        command without it (bash drops the NUL): strictly (a rule that raises is a failure) and through the isolated path."""
+        import rules as R
+        cmds = [e for r in R.RULES for e in r.block if isinstance(e, str)]
+        self.assertGreater(len(cmds), 300)
+        fx = R.TEST_FIXTURES
+
+        def ids(command, strict):
+            ctx = G.Ctx(tool="Bash", tool_input={"command": command}, cwd=fx.get("cwd", G.HOME), attended=False,
+                        session_id="t", fixtures=fx)
+            return sorted(h.rule.id for h in G.evaluate(ctx, disabled=set(), strict=strict))
+        with tempfile.TemporaryDirectory() as state:
+            old, G.STATE_DIR = G.STATE_DIR, state
+            try:
+                for c in cmds:
+                    want = ids(c, True)
+                    for i in (len(c) // 2, len(c)):                    # inside a word (or a space) and at the end
+                        d = c[:i] + "\x00" + c[i:]
+                        self.assertEqual(ids(d, False), want, d)
+                self.assertFalse(os.path.exists(os.path.join(state, "errors.log")))
+            finally:
+                G.STATE_DIR = old
+
+    def test_runs_of_backticks_and_open_braces_are_linear(self):
+        """The hook has a 20 s timeout and fails open: 100,000 backticks (a word rebuilt per substitution) and `{ ` * N (the
+        keyword list sliced per brace) must not take seconds."""
+        for s, want in (("`" * 100000, None), ("{ " * 100000 + "rm -rf ~/data/index", "rm"),
+                        ("{ " * 1000 + "rm -rf ~/data/index" + " }" * 1000, "rm"), ("`" * 50000 + "rm -rf ~/data/index", None)):
+            t0 = cpu()
+            c = G.parse(s, "/tmp")
+            G.evaluate(G.Ctx(tool="Bash", tool_input={"command": s}, cwd="/tmp", fixtures={}), disabled=set())
+            self.assertLess(cpu() - t0, 6.0, s[:3])
+            if want:
+                self.assertIn(want, [x.name for x in c])
+        c = G.parse("echo " + "`" * 7 + "x", "/tmp")                          # the word still holds every piece, in order
+        self.assertEqual(c[0].argv[0], "echo")
+        self.assertEqual(G.parse("echo a`b`c\"d\"'e'$(f)", "/tmp")[0].argv, ["echo", "a`...`cde$(...)"])
+
+    def test_tilde_plus_and_minus_are_pwd_and_oldpwd(self):
+        a = self.cmds("ls ~- ~+")[0]
+        self.assertEqual(a.args, ["~-", a.cwd])                    # ~+ is $PWD; ~- ($OLDPWD) is unknown without a cd
+        self.assertEqual(self.cmds("cd /tmp; cd /var; ls ~-/x ~+/y")[-1].args, ["/tmp/x", "/var/y"])
+        self.assertEqual(self.cmds("touch ~+/.config/x", "/srv")[0].args, ["/srv/.config/x"])
+        self.assertEqual(self.cmds("ls ~root/x ~bob ~/y")[0].args, ["/root/x", "/home/bob", H + "/y"])
+
+    def test_ansi_c_and_translated_strings_are_decoded(self):
+        self.assertEqual(self.cmds("touch ~/.config/cc-guar$'d'/off")[0].args, [H + "/.config/cc-guard/off"])
+        self.assertEqual(self.cmds('touch ~/.config/cc-guar$"d"/off')[0].args, [H + "/.config/cc-guard/off"])
+        self.assertEqual(self.cmds("cp x ~/.claude/settings.jso$'n'")[0].args, ["x", H + "/.claude/settings.json"])
+        self.assertEqual(self.cmds(r"echo $'a\tb' $'\x41\101B' $'it\'s' $'\q'")[0].args, ["a\tb", "AAB", "it's", "q"])
+        self.assertEqual(self.cmds("echo $'one two' three")[0].args, ["one two", "three"])
+        self.assertEqual(self.cmds("echo $\"x y\" z")[0].args, ["x y", "z"])
+        self.assertEqual(self.cmds("echo $HOME $")[0].args, [H, "$"])
+
+    def test_a_multi_value_loop_variable_in_program_position_is_not_split(self):
+        c = self.cmds("for J in 'echo x' 'touch /tmp/f'; do $J; done")
+        self.assertEqual([x.argv for x in c], [["echo x", "touch /tmp/f"]])    # one unknown program, never the guessed `echo`
+        self.assertEqual(self.cmds('for c in "nice -n 5 ls"; do $c /tmp; done')[0].argv, ["ls", "/tmp"])
+        self.assertEqual(self.cmds('J="firejail --quiet ls"; $J /tmp')[0].argv, ["ls", "/tmp"])
+
+    def test_ifs_set_in_the_command_is_honoured(self):
+        self.assertEqual(self.cmds('IFS=,; J="touch,/tmp/f"; $J')[0].argv, ["touch", "/tmp/f"])
+        self.assertEqual(self.cmds('IFS=": "; J="rm -rf:/tmp/f"; $J')[0].argv, ["rm", "-rf", "/tmp/f"])
+        self.assertEqual(self.cmds('J="touch /tmp/f"; $J')[0].argv, ["touch", "/tmp/f"])
+
+    def test_bash_o_pipefail_is_a_parsed_option(self):
+        for s in ("bash -o pipefail -c 'ls'", "bash -euo pipefail -c 'ls'", "sh -eo pipefail -c 'ls'", "sudo -n bash -o pipefail -c 'ls'"):
+            self.assertTrue(self.cmds(s)[0].pipefail, s)
+        for s in ("bash -c 'ls'", "bash -o xtrace -c 'ls'", "bash -c 'ls pipefail'", "echo -o pipefail; ls"):
+            self.assertFalse(any(x.pipefail for x in self.cmds(s)), s)
+
+    def test_find_is_a_reader_only_with_literal_words_and_known_tests(self):
+        import rules as R
+        for s, want in (("find ~/x -type f -name '*.py'", True), ("find ~/x -newer /tmp/s -maxdepth 2 -print0", True),
+                        ("find -- ~/x -name y -printf '%p\\n'", True), ("find ~/x -mtime -3 -size +1k", True),
+                        ("find ~/x $(echo -delete)", False), ('find ~/x "${X:--delete}"', False), ("find ~/x $A", False),
+                        ('find ~/x "$@"', False), ("find ~/x `echo -delete`", False), ("find ~/x -delete", False),
+                        ("find ~/x -fprintf /tmp/o %p", False), ("find ~/x -files0-from /tmp/l", False),
+                        ("find ~/x -exec ls {} +", False), ("find ~/x -frobnicate", False)):
+            self.assertEqual(R._find_only_reads(self.cmds(s)[0]), want, s)
+        self.assertEqual(R._find_roots(self.cmds("find -- ~/x ~/y -name z")[0]), [H + "/x", H + "/y"])
+        self.assertEqual(R._find_roots(self.cmds("find -L -- ~/x -name z")[0]), [H + "/x"])
+        self.assertEqual(R._delete_targets(self.cmds("find -- ~/x -name z -delete")[0]), ([H + "/x"], "contents"))
+
+    def test_process_substitution_on_a_pipe_stage_is_not_text(self):
+        import rules as R
+        c = self.cmds("echo ~/x | tee >(xargs rm -rf)")
+        self.assertTrue(R._has_proc_subst(c[1]))
+        self.assertFalse(R._output_stays_text(c[0]))
+        c = self.cmds("echo ~/x | sort -o >(xargs rm -rf)")
+        self.assertFalse(R._output_stays_text(c[0]))
+        c = self.cmds("echo ~/x | sort | head -1")
+        self.assertTrue(R._output_stays_text(c[0]))
+
+    def test_path_globs_that_can_name_the_guards_files(self):
+        import rules as R
+        for w in ("~/.config/cc-gu*/", "~/.loc*/lib", "~/.claude/sett*", "~/.local/lib/cc-g*", "/home/*/.config/cc-guard",
+                  "--x=~/.claude/sett*", "~/.l*/*/cc-guard"):
+            self.assertTrue(R._guard_path_globs(self.cmds(f"ls -d {w}")[0]), w)
+        for w in ("~/*.txt", "~/.cache/*", "/tmp/cc-g*", "~/.config/other*", "~/.claude/projects/*", "*.py", "x*"):
+            self.assertFalse(R._guard_path_globs(self.cmds(f"ls -d {w}")[0]), w)
+
+    def test_text_fed_to_xargs_is_its_operand_list(self):
+        c = self.cmds("xargs rm -f <<< ~/x/y")[0]
+        self.assertIn("xargs", c.wrappers)
+        self.assertEqual(c.stdin_text().split(), [H + "/x/y"])
+        c = self.cmds("xargs rm -f <<EOF\n~/x/y\nEOF")[0]
+        self.assertEqual(c.stdin_text(), "~/x/y")
+
+    def test_test_runners_the_commit_rule_knows(self):
+        import rules as R
+        for s in ("python3 -mpytest -q", "python -munittest", "python3 -m pytest", "coverage run -m pytest", "coverage run x.py",
+                  "make check", "make test-all", "pytest"):
+            self.assertTrue(R._runs_tests(self.cmds(s)[0]), s)
+        for s in ("coverage report", "make build", "python3 x.py", "make -n"):
+            self.assertFalse(R._runs_tests(self.cmds(s)[0]), s)
+
+    def test_pipefail_counts_only_when_a_set_or_shell_option_turns_it_on(self):
+        import rules as R
+        rule = next(r for r in R.RULES if r.id == "test-pipe-then-commit")
+        fx = R.TEST_FIXTURES
+
+        def hit(command):
+            ctx = G.Ctx(tool="Bash", tool_input={"command": command}, cwd=fx.get("cwd", H), fixtures=fx)
+            return rule.id in [h.rule.id for h in G.evaluate(ctx, disabled=set(), strict=True)]
+        for s in ("pytest | tail -1 && git commit -m 'pipefail'", "echo pipefail; pytest | tail -1 && git commit -m x",
+                  "set +o pipefail; pytest | tail -1 && git commit -m x", "set -o pipefail; set +o pipefail; pytest | tail && git push",
+                  "set -o pipefail; pytest | tail -1; set +o pipefail; pytest | tail -1 && git commit -m x",
+                  "python3 -mpytest | tail -1 && git commit -m x", "make check | tail && git push"):
+            self.assertTrue(hit(s), s)
+        for s in ("set -o pipefail; pytest | tail -1 && git commit -m x", "set -euo pipefail; make check | tail && git push",
+                  "set +o pipefail; set -o pipefail; pytest | tail -1 && git commit -m x",
+                  "bash -o pipefail -c 'pytest | tail -1 && git commit -m x'",
+                  "pytest | tail -1; [ ${PIPESTATUS[0]} -eq 0 ] && git commit -m x", "pytest | tail -1"):
+            self.assertFalse(hit(s), s)
+
+
 class Packaging(unittest.TestCase):
     def test_the_rules_table_is_generated_from_the_rules(self):
         r = subprocess.run(PY + [os.path.join(HERE, "cc_guard.py"), "rules", "--md"], capture_output=True, text=True,

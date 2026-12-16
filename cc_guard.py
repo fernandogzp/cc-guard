@@ -130,12 +130,63 @@ _MARK_TAIL = re.compile(HEREDOC_MARK + r"\d*")
 _MARK_END = re.compile(HEREDOC_MARK + r"(\d+)$")
 
 
+def _unquoted_mask(line: str, state):
+    """Which characters of `line` are shell syntax and not inside a quoted word. `state` = (quote, stack) carried over
+    from the previous line (a quote may span lines); -> (mask, state). `quote` is None, "'", "$'" or '"'; `stack` holds, for
+    each open `$(`, the quote state outside it and its paren depth (inside `$(` quoting starts afresh: a heredoc
+    there is real)."""
+    quote, stack = state
+    stack = [list(x) for x in stack]
+    mask = bytearray(len(line))
+    i, n = 0, len(line)
+    while i < n:
+        c = line[i]
+        if quote == "'":
+            if c == "'":
+                quote = None
+        elif quote == "$'":                             # $'...': a backslash escapes, \' included
+            if c == "\\":
+                i += 1
+            elif c == "'":
+                quote = None
+        elif quote == '"':
+            if c == "\\":
+                i += 1
+            elif c == '"':
+                quote = None
+            elif c == "$" and line.startswith("$(", i) and not line.startswith("$((", i):
+                stack.append([quote, 1])
+                quote = None
+                i += 1
+        elif c == "\\":
+            mask[i] = 1
+            i += 1
+        elif c == "$" and line.startswith("$'", i):
+            quote = "$'"
+            i += 1
+        elif c == "'" or c == '"':
+            quote = c
+        elif c == "#" and (i == 0 or line[i - 1] in " \t;&|()"):
+            break                                       # a comment: its quotes are text
+        else:
+            mask[i] = 1
+            if stack and c == "(":
+                stack[-1][1] += 1
+            elif stack and c == ")":
+                stack[-1][1] -= 1
+                if stack[-1][1] == 0:
+                    quote = stack.pop()[0]
+        i += 1
+    return mask, (quote, tuple(tuple(x) for x in stack))
+
+
 def strip_heredocs(s: str, bodies=None) -> str:
     """Drop heredoc bodies (data, not commands) — except a body fed to a shell (`bash <<EOF`), which is code.
     `bodies`, when given, collects {n: (delimiter, body)} and every `<<DELIM` in the returned text is tagged with the
     number n of its heredoc (counted in the order the `<<` appear), so that the command that wrote `<<DELIM` takes
     exactly that body: two heredocs with one delimiter, one of them inside `$(...)`, cannot swap."""
     out, pending, count = [], [], 0
+    qstate = (None, ())                                 # quote state at the start of the next command line
     for line in s.split("\n"):
         if pending:
             delim, dash, keep, buf, n = pending[0]
@@ -151,10 +202,14 @@ def strip_heredocs(s: str, bodies=None) -> str:
                     out.append(line)
             continue
         ends = []
+        mask, qstate = _unquoted_mask(line, qstate)
         for m in HEREDOC_START.finditer(line):
             # `<<<` (here-string) never matches: the char after `<<` would be `<`
             if m.start() > 0 and line[m.start() - 1] == "<":
                 continue
+            if not mask[m.start()]:
+                continue                                # `echo "a << b"`, `bash -c 'cat <<EOF ...'`: inside a quoted word, the
+                                                        # heredoc (if any) belongs to the parse of that word's text
             before = line[:m.start()]
             if before.count("((") > before.count("))"):
                 continue                                # $((1<<n)), ((x<<=2)): a shift, not a heredoc
@@ -216,6 +271,18 @@ REDIR_OPS = ("&>>", "&>", ">>", ">|", ">&", "<&", "<<<", "<<-", "<<", "<>", ">",
 CTRL_OPS = ("&&", "||", "|&", ";;", ";", "|", "&", "(", ")")
 
 
+_ANSI_C = {"n": "\n", "t": "\t", "r": "\r", "a": "\a", "b": "\b", "e": "\x1b", "E": "\x1b", "f": "\f", "v": "\v"}
+_ANSI_C_NUM = re.compile(r"x[0-9a-fA-F]{1,2}|u[0-9a-fA-F]{1,4}|U[0-9a-fA-F]{1,8}|[0-7]{1,3}")
+
+
+def _extend(cur, more):
+    """Append to the word being built, in place (`cur = (cur or []) + more` copies it each time: quadratic on `` ` `` * N)."""
+    if cur is None:
+        cur = []
+    cur.extend(more)
+    return cur
+
+
 def tokenize(s: str):
     """-> (tokens, subs). tokens: ('w', text) | ('op', op) | ('redir', op). subs: inner command strings of
     $(..), `..`, <(..), >(..) — they run too, so the caller parses them as well."""
@@ -242,7 +309,7 @@ def tokenize(s: str):
         if c == "'":
             k = s.find("'", i + 1)
             k = n if k < 0 else k
-            cur = (cur or []) + list(s[i + 1:k])
+            cur = _extend(cur, list(s[i + 1:k]))
             i = k + 1
             continue
         if c == '"':
@@ -267,25 +334,50 @@ def tokenize(s: str):
                     continue
                 buf.append(s[j])
                 j += 1
-            cur = (cur or []) + buf
+            cur = _extend(cur, buf)
             i = j + 1
+            continue
+        if c == "$" and i + 1 < n and s[i + 1] == "'":       # $'...': bash decodes it; `cc-guar$'d'` is `cc-guard`
+            j, buf = i + 2, []
+            while j < n and s[j] != "'":
+                if s[j] == "\\" and j + 1 < n:
+                    e = s[j + 1]
+                    m = _ANSI_C_NUM.match(s, j + 1)
+                    if m:
+                        g = m.group(0)
+                        try:
+                            buf.append(chr(int(g[1:], 16) if g[0] in "xuU" else int(g, 8)))
+                        except (ValueError, OverflowError):
+                            buf.append("?")
+                        j = m.end()
+                        continue
+                    buf.append(_ANSI_C.get(e, e))
+                    j += 2
+                    continue
+                buf.append(s[j])
+                j += 1
+            cur = _extend(cur, buf)
+            i = j + 1
+            continue
+        if c == "$" and i + 1 < n and s[i + 1] == '"':       # $"...": a translated string, read as a plain double-quoted one
+            i += 1
             continue
         if c == "$" and s.startswith("$((", i):
             k = _match_paren(s, i + 1)
-            cur = (cur or []) + list("$((...))")
+            cur = _extend(cur, list("$((...))"))
             i = k + 1
             continue
         if c == "$" and s.startswith("$(", i):
             k = _match_paren(s, i + 1)
             subs.append(s[i + 2:k])
-            cur = (cur or []) + list("$(...)")
+            cur = _extend(cur, list("$(...)"))
             i = k + 1
             continue
         if c == "`":
             k = s.find("`", i + 1)
             k = n if k < 0 else k
             subs.append(s[i + 1:k])
-            cur = (cur or []) + list("`...`")
+            cur = _extend(cur, list("`...`"))
             i = k + 1
             continue
         if c in "<>" and i + 1 < n and s[i + 1] == "(" and cur is None:
@@ -394,6 +486,7 @@ class Cmd:
         self.piped_opaque = False         # the next pipe stage is code the parser did not expose: ( ... ), sh -c '...'
         self.heredocs = []                # bodies of the heredocs this command reads (<<EOF ... EOF)
         self.xtrace = False               # runs in a shell started with -x (bash -xc '...'): every line is echoed
+        self.pipefail = False             # runs in a shell started with -o pipefail (bash -o pipefail -c '...')
         self.in_exec = False              # written inside the string of `docker exec c sh -c '...'`: it runs in the container
         self.name = os.path.basename(argv[0]) if argv else ""
 
@@ -455,7 +548,11 @@ USER_NAME = os.path.basename(HOME)
 def expand(word: str, vars_: dict) -> str:
     if word == "~" or word.startswith("~/"):
         word = HOME + word[1:]
-    elif word.startswith("~") and re.match(r"~[A-Za-z0-9._-]+(/|$)", word):
+    elif word == "~+" or word.startswith("~+/"):             # ~+ is $PWD
+        word = (vars_.get("PWD") if isinstance(vars_.get("PWD"), str) else HOME) + word[2:]
+    elif (word == "~-" or word.startswith("~-/")) and isinstance(vars_.get("OLDPWD"), str):
+        word = vars_["OLDPWD"] + word[2:]                    # ~- is $OLDPWD, known when the command itself did the cd
+    elif word.startswith("~") and re.match(r"~[A-Za-z0-9_][A-Za-z0-9._-]*(/|$)", word):
         user, _, rest = word[1:].partition("/")       # ~user: that user's home (ours when it is us, /root for root)
         home = HOME if user == USER_NAME else ("/root" if user == "root" else os.path.join(os.path.dirname(HOME), user))
         word = home + ("/" + rest if rest else "")
@@ -510,11 +607,17 @@ def unwrap(words, cwd, vars_, depth):
     while i < len(words):
         while i < len(words) and ASSIGN_RE.match(words[i]):
             i += 1
-        if i < len(words) and re.search(r"\s", words[i]) and any(
-                v == words[i] or (isinstance(v, list) and words[i] in v) for v in vars_.values()):
+        ifs = vars_.get("IFS") if isinstance(vars_.get("IFS"), str) else None
+        if i < len(words) and (re.search(r"\s", words[i]) or (ifs and any(ch in words[i] for ch in ifs))) and any(
+                v == words[i] or (isinstance(v, list) and v == [words[i]]) for k, v in vars_.items() if k != "IFS"):
             # `X="rm -rf"; $X dir`: bash word-splits an unquoted expansion in the program position, so the program is the
             # first word of the value, not the whole value. Only a word that IS a variable's value, so a quoted name with a
             # space ("/opt/my tools/run") stays one program; and only the program word, never the arguments.
+            # A loop variable with several values (`for J in 'echo x' 'touch f'; do $J; done`) is NOT split: its values are
+            # separate commands the parser does not model, so the word stays one unknown program and the rules fail closed.
+            if ifs:                                   # IFS=,; J="touch,f"; $J
+                words = words[:i] + [x for x in re.split("[" + re.escape(ifs) + r"\s]+", words[i]) if x] + words[i + 1:]
+                continue
             words = words[:i] + words[i].split() + words[i + 1:]
             continue
         if i >= len(words):
@@ -537,6 +640,9 @@ def unwrap(words, cwd, vars_, depth):
                     if j + 1 < len(words):
                         cwd = _abspath(expand(words[j + 1], vars_), cwd)
                     j += 2
+                elif w.startswith("--chdir=") or (w.startswith("-C") and not w.startswith("--") and len(w) > 2):
+                    cwd = _abspath(expand(w.split("=", 1)[1] if w.startswith("--") else w[2:], vars_), cwd)
+                    j += 1                           # env --chdir=dir cmd / env -Cdir cmd
                 elif w in ("-S", "--split-string"):
                     # env -S 'cmd args' : the string is split into words that run
                     words = words[:j] + (words[j + 1].split() if j + 1 < len(words) else []) + words[j + 2:]
@@ -658,11 +764,12 @@ def unwrap(words, cwd, vars_, depth):
             if any("c" in w[1:] for w in opts) or len(words) == i + 1:
                 return [], cwd, wrappers, [Cmd(["__opaque__", "a shell nested too deep"], [], cwd, [], [])]
         if w0 in ("bash", "sh", "dash", "zsh") and depth < 6:
-            j, script, wants, xtrace = i + 1, None, False, False
+            j, script, wants, xtrace, pipefail = i + 1, None, False, False, False
             while j < len(words):
                 w = words[j]
                 if w in ("-o", "-O", "+o", "+O", "--rcfile", "--init-file"):
                     xtrace = xtrace or (w == "-o" and words[j + 1:j + 2] == ["xtrace"])
+                    pipefail = pipefail or (w == "-o" and words[j + 1:j + 2] == ["pipefail"])
                     j += 2                                # these take a value: bash -euo pipefail -c '...'
                     continue
                 if w == "--":
@@ -673,6 +780,7 @@ def unwrap(words, cwd, vars_, depth):
                         wants = wants or "c" in w[1:]
                         xtrace = xtrace or "x" in w[1:]
                         if w[-1] in "oO" and len(w) > 2:
+                            pipefail = pipefail or (w[-1] == "o" and words[j + 1:j + 2] == ["pipefail"])
                             j += 1                        # -euo pipefail: the bundle's last letter takes the next word
                     j += 1
                     continue
@@ -684,13 +792,22 @@ def unwrap(words, cwd, vars_, depth):
                 wrappers.append(w0 + " -c")
                 if xtrace:
                     wrappers.append("xtrace")             # `bash -xc '...'`: the body runs with xtrace on
+                if pipefail:
+                    wrappers.append("pipefail")           # `bash -o pipefail -c '...'`: the body runs with pipefail on
                 return [], cwd, wrappers, nested
             break
         break
     return words[i:], cwd, wrappers, nested
 
 
+def _nonul(s):
+    """bash cannot pass a NUL byte in an argument (it drops it), so a word is judged without them; os.path.realpath and
+    os.stat raise ValueError("embedded null byte") on one, which per-rule isolation would turn into a skipped rule."""
+    return s.replace("\0", "") if isinstance(s, str) and "\0" in s else s
+
+
 def _abspath(p: str, cwd: str) -> str:
+    p, cwd = _nonul(p), _nonul(cwd)
     if not p:
         return cwd
     if not os.path.isabs(p):
@@ -698,9 +815,25 @@ def _abspath(p: str, cwd: str) -> str:
     return os.path.normpath(p)
 
 
+def _bare_builtin(words):
+    """`words` without leading `command` / `builtin` (and `command`'s -p / --), so the builtin behind them is seen as the
+    builtin it is: `command cd d` changes the directory, `builtin export V=x` sets V. A `command -v x` / `-V x` lookup
+    runs nothing and stays as it is."""
+    i = 0
+    while i < len(words) and words[i] in ("command", "builtin"):
+        j = i + 1
+        while j < len(words) and words[j] in ("-p", "--"):
+            j += 1
+        if words[i] == "command" and words[j:j + 1] and words[j].startswith("-") and words[j] != "-":
+            break                                       # -v / -V (or an unknown option): not a plain run
+        i = j
+    return words[i:]
+
+
 def parse(command: str, cwd: str, vars_=None, depth=0, bodies=None):
     """Command string -> flat list of Cmd (including every substitution and every `bash -c` body).
     `bodies` is passed only for a $(...) body: its heredoc text was already cut out of the enclosing command."""
+    command, cwd = _nonul(command), _nonul(cwd)
     vars_ = {} if vars_ is None else vars_
     vars_.setdefault("HOME", HOME)
     vars_.setdefault("PWD", cwd)
@@ -721,8 +854,10 @@ def parse(command: str, cwd: str, vars_=None, depth=0, bodies=None):
         redirs, heredocs = seg_redirs, seg_heredocs
         seg_words, seg_redirs, seg_heredocs = [], [], []
         this = None
-        while words and unbrace(words[0]) in KEYWORDS:
-            words = words[1:]
+        skip = 0
+        while skip < len(words) and unbrace(words[skip]) in KEYWORDS:
+            skip += 1                                   # (`{ ` * N: slicing per keyword was quadratic)
+        words = words[skip:]
         if words and words[0] == "function":           # `function f { body; }`: only the header goes, the body is code
             words = words[2:]
             while words and unbrace(words[0]) in KEYWORDS | {"()"}:
@@ -742,15 +877,17 @@ def parse(command: str, cwd: str, vars_=None, depth=0, bodies=None):
             words = []
         words = [x for w in words for x in expand_words(w, vars_)]
         redirs = [(o, expand(unbrace(t), vars_)) for o, t in redirs]
-        if words and words[0] in ("export", "local", "declare", "typeset", "readonly"):
-            for w in words[1:]:                        # export D=~/x: later words may use $D
+        core = _bare_builtin(words)                    # `command cd d` / `builtin export V=x` run the builtin itself
+        if core and core[0] in ("export", "local", "declare", "typeset", "readonly"):
+            for w in core[1:]:                         # export D=~/x: later words may use $D
                 if ASSIGN_RE.match(w):
                     k, v = w.split("=", 1)
                     vars_[k] = expand(v, vars_)
-        if words and words[0] in ("cd", "pushd"):
-            operands = [w for w in words[1:] if not (w.startswith("-") and w != "-" and len(w) <= 2)]
+        if core and core[0] in ("cd", "pushd"):
+            operands = [w for w in core[1:] if not (w.startswith("-") and w != "-" and len(w) <= 2)]
             target = operands[0] if operands else HOME
             if target != "-":
+                vars_["OLDPWD"] = cwd
                 cwd = _abspath(target, cwd)
                 vars_["PWD"] = cwd
             words = []
@@ -759,6 +896,7 @@ def parse(command: str, cwd: str, vars_=None, depth=0, bodies=None):
             for c in nested:                         # the body of `docker exec c sh -c '...'` / `bash -xc '...'`
                 c.in_exec = c.in_exec or any(w in REMOTE_WRAPPERS for w in wrappers)
                 c.xtrace = c.xtrace or "xtrace" in wrappers
+                c.pipefail = c.pipefail or "pipefail" in wrappers
             out.extend(nested)
             if argv and os.path.basename(argv[0]) in ("bash", "sh", "zsh", "dash") and depth < 6:
                 for op, t in redirs:                 # bash <<< "cmd": a here-string fed to a shell is code
@@ -812,9 +950,18 @@ def parse(command: str, cwd: str, vars_=None, depth=0, bodies=None):
 
 # ------------------------------------------------------------------------------------------------------------ paths
 
+def realpath(path: str) -> str:
+    """os.path.realpath that never raises on what a rule hands it (a NUL is dropped, as bash drops it)."""
+    path = _nonul(path)
+    try:
+        return os.path.realpath(path)
+    except (OSError, ValueError):
+        return path
+
+
 def forms(path: str):
     """The literal and the resolved spelling of a path (either may be what a rule names)."""
-    p = os.path.normpath(path)
+    p = os.path.normpath(_nonul(path))
     r = _REAL.get(p)
     if r is None:                                   # one hook call judges one moment: resolve each path once
         try:
@@ -1007,7 +1154,7 @@ class Ctx:
             return [n.replace("TODAY", today) for n in self.fx.get("listdir", {}).get(os.path.normpath(path), [])]
         try:
             return os.listdir(path)
-        except OSError:
+        except (OSError, ValueError):
             return []
 
     def has_program(self, name: str) -> bool:
@@ -1087,7 +1234,7 @@ class Ctx:
             return self.fx.get("modes", {}).get(os.path.normpath(path))
         try:
             return os.stat(path).st_mode
-        except OSError:
+        except (OSError, ValueError):
             return None
 
     def git(self, cwd: str, *args, timeout=2.0):
@@ -1173,8 +1320,11 @@ def evaluate(ctx: Ctx, rules=None, disabled=None, strict=None):
     hits = []
     cmds = None
     if ctx.tool == "Bash":
+        command = _nonul(ctx.tool_input.get("command") or "")
+        if command != (ctx.tool_input.get("command") or ""):
+            ctx.tool_input = dict(ctx.tool_input, command=command)      # rules that read the raw text see what bash runs
         try:
-            cmds = parse(ctx.tool_input.get("command") or "", ctx.cwd)
+            cmds = parse(command, ctx.cwd)
         except Exception as e:                           # RecursionError on absurd nesting: unreadable is "ask", not a pass
             if strict:
                 raise

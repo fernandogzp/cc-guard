@@ -20,7 +20,7 @@ import fnmatch
 import os
 import re
 
-from cc_guard import HOME, path_of, relation, forms, _abspath, is_glob, glob_match, isdir, isfile, exists
+from cc_guard import HOME, path_of, relation, forms, realpath, _abspath, is_glob, glob_match, isdir, isfile, exists
 
 RULES = []
 
@@ -262,7 +262,7 @@ def _delete_targets(cmd):
                 roots = []
                 for x in src.args:
                     if x.startswith("-") or x in ("(", ")", "!"):
-                        if x in ("-H", "-L", "-P") and not roots:
+                        if x in ("-H", "-L", "-P", "--") and not roots:
                             continue
                         break
                     roots.append(x)
@@ -279,7 +279,7 @@ def _delete_targets(cmd):
         return [path_of(p, cmd) for p in pos[:-1]], True
     if n == "find":
         a = cmd.args
-        while a and (a[0] in ("-H", "-L", "-P") or a[0].startswith("-O") or a[0] == "-D"):
+        while a and (a[0] in ("-H", "-L", "-P", "--") or a[0].startswith("-O") or a[0] == "-D"):
             a = a[2:] if a[0] == "-D" else a[1:]       # find's own options come before the roots
         deleting = "-delete" in a or any(x in ("-exec", "-execdir", "-ok") and i + 1 < len(a) and
                                           os.path.basename(a[i + 1]) in ("rm", "shred", "unlink", "truncate")
@@ -435,13 +435,37 @@ def _protected_any(cmd, ctx, decision):
              "rm -rf ~/app/dist", "truncate -s 0 ~/data/index/main.sqlite", ": > ~/data/index/main.sqlite",
              "sudo rm -rf ~/app/dist", "bash -c 'rm -rf ~/data/index'", "cd ~/app && git clean -fdx",
              "git -C ~/app worktree remove --force dist", "rm -rf ~/notes/log",
-             "ln -sf /tmp/other.db ~/data/store.db", "cd ~/data && ln -sfn other.db store.db"],
+             "ln -sf /tmp/other.db ~/data/store.db", "cd ~/data && ln -sfn other.db store.db",
+             # 1.1.5: `command` / `builtin` in front of a builtin must not hide it from the parser's cwd and variable tracking
+             "command cd ~/data && rm -rf index", "builtin cd ~/data && rm -rf index", "\\cd ~/data && rm -rf index",
+             "command command cd ~/data && rm -rf index", "command -p cd ~/data && rm -rf index",
+             "command export D=~/data/index; rm -rf $D", "builtin export D=~/data/index; rm -rf $D",
+             "command rm -rf ~/data/index", "env -C ~/data rm -rf index", "env --chdir=$HOME/data rm -rf index",
+             "env --chdir ~/data rm -rf index", "env -C$HOME/data rm -rf index",
+             # 1.1.5: a heredoc inside the string of bash -c / sh -c / eval is that string's own, not the outer command's
+             "bash -c 'cat <<EOF | sh\nrm -rf ~/data/index\nEOF'", 'sh -c "cat <<EOF | sh\nrm -rf ~/data/index\nEOF"',
+             'eval "cat <<EOF | sh\nrm -rf ~/data/index\nEOF"', "bash -c 'sh <<-EOF\n\trm -rf ~/data/index\n\tEOF\n'",
+             "bash -c 'x=1\ncat <<EOF | sh\nrm -rf ~/data/index\nEOF\n'",
+             # 1.1.5: a quoted `<<` is text: it opens no heredoc, so the line after it is a command
+             'echo "a << b"\nrm -rf ~/data/index', "python3 -c 'x = 1 << 3'\nrm -rf ~/data/index",
+             "grep '<<EOF' f\nrm -rf ~/data/index", 'git commit -m "use <<EOF"\nrm -rf ~/data/index',
+             # 1.1.5: bash drops a NUL byte in an argument; a path word with one is judged without it
+             "rm -rf ~/data/index\x00", "rm -rf ~/data/in\x00dex", "rm -rf ~/data/index\x00 && echo", "cd ~/data\x00 && rm -rf index",
+             # 1.1.5: ~+ is $PWD and ~- is $OLDPWD; $'...' and $"..." are decoded; find takes `--` before its roots
+             "cd ~/data && rm -rf ~+/index", "cd ~/data; cd /tmp; rm -rf ~-/index", "rm -rf ~/data/ind$'e'x", 'rm -rf ~/data/$"index"',
+             "cd /tmp && find -- ~/data/index -name '*.tmp' -delete", "find -- ~/data/index -name '*.tmp' | xargs rm -f"],
       allow=['docker exec db rm -rf /var/lib/postgresql/data/pg_wal/x', 'docker exec db rm -rf /var/lib', 'kubectl exec -it pod -- rm -rf /tmp/cache', "docker exec db sh -c 'rm -rf /usr/*'", 'docker compose exec -T web rm -rf /var/*', "sudo find /var/log -name '*.gz' -delete", 'find ~ -name .DS_Store -delete', "cd ~ && find . -name '*.pyc' -delete", "find ~/.config -name '*.orig' -delete", 'mv ~/.bashrc ~/.bashrc.bak', 'rm ~/.ssh/id_rsa.pub', 'ssh-keygen -y -f ~/.ssh/id_ed25519 > ~/.ssh/id_ed25519.pub', "echo 'export X=1' >> ~/.bashrc", 'rm -rf /var/lib/docker/tmp/x', 'rm ~/.ssh/known_hosts', 'echo x | tee -a ~/.bashrc', 'cp ~/.bashrc.bak ~/.bashrc', 'rm -rf ~/.config/someapp/cache', 'rm -rf /tmp/{a,b}', 'for f in /tmp/a /tmp/b; do rm -rf "$f"; done', 'cp ~/data/store.db /tmp/copy.db', 'find -L /tmp/x -delete', 'echo \'{"a":1,"b":2}\' > /tmp/x.json', 'mkdir -p ~/Documents/notes', 'rm ~/Documents/old.txt', "rm -rf ~/.cache/pip", "rm ~/.claude/projects/-proj/memory/old_note.md", "ls -la ~/data/index",
              "rm -rf /tmp/x", "echo 'rm -rf ~/data/index' >> notes.md", "cp ~/data/store.db /tmp/copy.db",
              "find ~/data/index -name '*.sqlite' -size +1G", "rm -rf ~/worktrees/old-experiment",
              "cd ~/app && git clean -n", "cat > /tmp/x <<'EOF'\nrm -rf ~/data/index\nEOF",
              "cd ~/notes && rm log/2026-11.md.bak", "cd ~/notes && mv log/x.tmp log/2026-11.md",
-             "mv ~/data/index/a.tmp ~/data/index/a.json", "ln -s ~/data/store.db /tmp/view.db", "ln -sf a b"],
+             "mv ~/data/index/a.tmp ~/data/index/a.json", "ln -s ~/data/store.db /tmp/view.db", "ln -sf a b",
+             "command -v cd ~/data && rm -rf index", "command -V cd ~/data; rm -rf index", "command cd /tmp && rm -rf index",
+             "builtin export D=/tmp/x; rm -rf $D", "env --chdir=/tmp rm -rf index", "env -C/tmp rm -rf index",
+             "bash -c 'cat <<EOF > /tmp/x\nrm -rf ~/data/index\nEOF'", 'sh -c "cat > /tmp/x <<\'EOF\'\nrm -rf ~/data/index\nEOF"',
+             'echo "a << b"\nrm -rf /tmp/x', 'git commit -m "use <<EOF"\nls ~/data/index', "echo '<<EOF'; rm -rf /tmp/y",
+             "cd /tmp && rm -rf ~+/x", "cd /tmp; cd ~/data; rm -rf ~-/x", "rm -rf /tmp/$'x'", "cd /tmp && find -- . -name '*.tmp' -delete",
+             "command -v git", "rm -rf /tmp/x\x00"],
       host=True)
 def protected_delete(cmd, ctx):
     return _protected_any(cmd, ctx, "deny")
@@ -637,11 +661,14 @@ def resume_live_session(cmd, ctx):
       "`sudo timeout` runs timeout as root: a hung sudo prompt is never timed out, and the kill runs as root",
       "timeout N sudo -n <cmd>",
       "standing rule on the author's machine",
-      block=["sudo timeout 10 ls /root", "sudo -n timeout 5 cat /var/log/syslog"],
-      allow=["timeout 10 sudo -n ls /root", "timeout 5 ls"])
+      block=["sudo timeout 10 ls /root", "sudo -n timeout 5 cat /var/log/syslog",
+             "timeout 60 sudo timeout 10 ls /root", "timeout 60 sudo -n timeout -k 5 10 cat /var/log/syslog",
+             "nice timeout 60 sudo nice timeout 10 ls /root", "sudo -n env FOO=1 timeout 10 ls /root"],
+      allow=["timeout 10 sudo -n ls /root", "timeout 5 ls", "timeout 60 sudo -n ls /root", "timeout 60 timeout 10 ls",
+             "sudo -n ls /root", "timeout 60 sudo -n nice ls /root"])
 def sudo_timeout(cmd, ctx):
     w = cmd.wrappers
-    return "sudo" in w and "timeout" in w and w.index("sudo") < w.index("timeout")
+    return "sudo" in w and "timeout" in w[w.index("sudo") + 1:]     # ANY timeout after a sudo: `timeout 60 sudo timeout 10 x` too
 
 
 @rule("sudo-user-cli", "deny",
@@ -1552,7 +1579,7 @@ def inplace_running_script(cmd, ctx):
     for t in _inplace_targets(cmd):
         if not any(_under(t, d) for d in WATCHED_SCRIPT_DIRS) and not t.endswith(".sh"):
             continue
-        real = os.path.realpath(t)
+        real = realpath(t)
         if real in ctx.running_paths() or t in ctx.running_paths():
             return f"{t} is running now"
     return False
@@ -1752,20 +1779,47 @@ def _find_acts(cmd):
     return any(x in _FIND_ACTIONS or x.startswith("-fprint") for x in cmd.args)
 
 
+#: find primaries that only test, descend or print to stdout. Anything else (-delete, -exec*, -ok*, -fprint*, -fls,
+#: -files0-from, an unknown word) is not on the list, and a word bash still has to expand ($X, `...`, $(...)) can BE one.
+_FIND_READ_TESTS = {"-name", "-iname", "-path", "-ipath", "-wholename", "-iwholename", "-regex", "-iregex", "-regextype",
+                    "-lname", "-ilname", "-type", "-xtype", "-newer", "-anewer", "-cnewer", "-mtime", "-mmin", "-atime",
+                    "-amin", "-ctime", "-cmin", "-used", "-size", "-empty", "-user", "-group", "-uid", "-gid", "-nouser",
+                    "-nogroup", "-perm", "-links", "-inum", "-samefile", "-fstype", "-readable", "-writable", "-executable",
+                    "-maxdepth", "-mindepth", "-depth", "-d", "-xdev", "-mount", "-prune", "-quit", "-print", "-print0",
+                    "-printf", "-ls", "-o", "-or", "-a", "-and", "-not", "-true", "-false", "-follow", "-daystart",
+                    "-noleaf", "-H", "-L", "-P", "--"}
+
+
+def _find_only_reads(cmd):
+    """A `find` whose every word is literal and whose every primary is a known test or stdout printer: an action can
+    hide in `$(echo -fprintf)`, `"${X:--delete}"`, `$A` or `"$@"`, which bash only expands later."""
+    for x in cmd.args:
+        if "$" in x or "`" in x:
+            return False
+        if x.startswith("-") and x not in _FIND_READ_TESTS and not re.fullmatch(r"-newer[aBcm][aBcmt]|-O[0-3]?|-[0-9][0-9.]*[a-zA-Z]?", x):
+            return False
+    return True
+
+
+def _has_proc_subst(cmd):
+    """A process substitution in a word or a redirect target: `tee >(xargs rm -rf)`, `sort -o >(...)`."""
+    return any(k in w for w in list(cmd.argv) + [t or "" for _, t in cmd.redirs] for k in ("<(...)", ">(...)"))
+
+
 def _output_stays_text(cmd):
     """Does what `cmd` prints only reach text filters and the terminal? False inside $(...) when a command that is not a
     printer or reader takes the words, and as soon as anything downstream of the pipe can act on the lines (xargs, a
     loop, a shell, an unknown program). sed and awk count only in a form that cannot run or write anything."""
     if cmd.captured and not (cmd.consumers and all(u.name in _TEXT_USERS and _output_stays_text(u) for u in cmd.consumers)):
         return False
-    if cmd.piped_opaque:
+    if cmd.piped_opaque or _has_proc_subst(cmd):
         return False
     n = cmd.piped_to
     for _ in range(64):
         if n is None:
             return True
-        if n.piped_opaque or "xargs" in n.wrappers:      # `| xargs tee` is parsed as plain `tee`: the lines become operands
-            return False
+        if n.piped_opaque or _has_proc_subst(n) or "xargs" in n.wrappers:   # `| xargs tee` is parsed as plain `tee`: the lines
+            return False                                  # become operands; `| tee >(xargs rm -rf)`: they reach a command
         if n.name in TEXT_FILTERS:
             if any(x.startswith(_FILTER_RUNS) for x in n.args):
                 return False
@@ -1798,7 +1852,7 @@ def _find_roots(cmd):
     """The directories a find starts from: its operands before the first expression (`-name x`, `-path ~/.claude` and
     `-prune` are patterns, not places it lists)."""
     a, i, roots = cmd.args, 0, []
-    while i < len(a) and a[i] in ("-H", "-L", "-P") or (i < len(a) and (a[i] == "-D" or a[i].startswith("-O"))):
+    while i < len(a) and (a[i] in ("-H", "-L", "-P", "--") or a[i] == "-D" or a[i].startswith("-O")):
         i += 2 if a[i] == "-D" else 1
     while i < len(a) and not (a[i].startswith("-") or a[i] in ("(", "!", ")", ",")):
         roots.append(_p(a[i], cmd))
@@ -1806,18 +1860,42 @@ def _find_roots(cmd):
     return roots or [_p(".", cmd)]
 
 
+def _is_guard_path(t):
+    """`t` is the guard's config, code or hook settings (or the task state), or a parent of one inside the home
+    directory (`~/.local`, not `~` or `/`)."""
+    if _under(t, GUARD_CONF) or _guard_code(t) or _hook_settings(t) or _under(t, TASK_STATE):
+        return True
+    return os.path.normpath(t) != H and _under(t, H) and any(relation(t, x) == "ancestor"
+                                                              for x in (GUARD_CONF, GUARD_LIB, SETTINGS, GUARD_SELF, TASK_STATE))
+
+
+def _guard_path_globs(cmd):
+    """Glob words written as paths (`/...` or `~...`) that can expand to one of the guard's files, to something inside
+    them, or to a parent of them inside the home directory: `~/.config/cc-gu*/`, `~/.loc*/lib`, `~/.claude/sett*`."""
+    prot = (GUARD_CONF, GUARD_LIB, SETTINGS, TASK_STATE)
+    for w in cmd.argv[1:]:
+        for piece in re.split(r"[=:,\s'\"()]+", w):
+            if not (is_glob(piece) and (piece.startswith("/") or piece.startswith("~"))):
+                continue
+            g = os.path.normpath(os.path.expanduser(piece))
+            parts = g.split("/")
+            for x in prot:
+                if any(glob_match(x, "/".join(parts[:n])) for n in range(2, len(parts) + 1)):
+                    return True                      # the glob, or a prefix of it, can be the protected path itself
+                xp = x.split("/")
+                if any(glob_match("/".join(xp[:n]), g) for n in range(len(H.split("/")) + 1, len(xp))):
+                    return True                      # ...or a parent of it below the home directory
+    return False
+
+
 def _names_guard_files(cmd):
     """A path the command prints is the guard's config, code or hook settings (or the task state), or a parent of one
-    inside the home directory (`~/.local`, not `~` or `/`)."""
+    inside the home directory (`~/.local`, not `~` or `/`); or a glob word that can expand to one."""
     if not _prints_paths(cmd):
         return False
-    for t in (_find_roots(cmd) if cmd.name == "find" else _mentions(cmd)):
-        if _under(t, GUARD_CONF) or _guard_code(t) or _hook_settings(t) or _under(t, TASK_STATE):
-            return True
-        if os.path.normpath(t) != H and _under(t, H) and any(relation(t, x) == "ancestor"
-                                                              for x in (GUARD_CONF, GUARD_LIB, SETTINGS, GUARD_SELF, TASK_STATE)):
-            return True
-    return False
+    if _guard_path_globs(cmd):
+        return True
+    return any(_is_guard_path(t) for t in (_find_roots(cmd) if cmd.name == "find" else _mentions(cmd)))
 
 
 def _p(word, cmd):
@@ -1908,7 +1986,30 @@ def _recursive(cmd):
                  "find ~/.local/lib/cc-guard -type f | xargs rm -f", "x=$(ls -d ~/.local/lib/cc-guard); rm -rf $x",
                  "find ~/.local -type f | while read f; do rm -f \"$f\"; done", "ls ~/.local/lib/cc-guard | sh",
                  "ls ~/.local/lib/cc-guard | sed 's/^/rm /e'", "ls -d ~/.claude/settings.json | xargs -I{} cp /tmp/x {}")],
-             "find ~/.config/cc-guard -delete", "find ~/.config/cc-guard -fprint ~/.config/cc-guard/off"],
+             "find ~/.config/cc-guard -delete", "find ~/.config/cc-guard -fprint ~/.config/cc-guard/off",
+             # 1.1.5: `command` / `builtin` / env --chdir in front of a cd; ~+ and ~-; $'...' and $"..." are decoded
+             "command cd ~/.config/cc-guard && touch off", "builtin cd ~/.config/cc-guard && touch off",
+             "env --chdir=$HOME/.config/cc-guard touch off", "env -C$HOME/.config/cc-guard touch off",
+             "touch ~+/.config/cc-guard/off", "cd ~ && touch ~+/.config/cc-guard/off", "cd ~/.config/cc-guard; cd /tmp; touch ~-/off",
+             "touch ~/.config/cc-guar$'d'/off", 'touch ~/.config/cc-guar$"d"/off', "touch ~/.config/cc-guard/$'o'ff",
+             {"tool": "Bash", "input": {"command": "cp /tmp/x ~/.claude/settings.jso$'n'"}, "attended": False},
+             # 1.1.5: a loop variable with several values is not one command; IFS is honoured; printf -v is not a printer
+             "for J in 'echo x' 'touch ~/.config/cc-guard/off'; do $J; done", 'IFS=,; J="touch,$HOME/.config/cc-guard/off"; $J',
+             'printf -v f %s ~/.config/cc-guard; touch "$f/off"',
+             # 1.1.5: a NUL byte in a path word, a heredoc in a quoted string, a quoted `<<`
+             "touch ~/.config/cc-guard/off\x00", "touch ~/.config/cc-guard/o\x00ff",
+             {"tool": "Write", "input": {"file_path": f"{H}/.config/cc-guard/off\x00", "content": ""}},
+             "bash -c 'cat <<EOF | sh\ntouch ~/.config/cc-guard/off\nEOF'", 'echo "a << b"\ntouch ~/.config/cc-guard/off',
+             # 1.1.5: a find is a reader only with literal words and known tests; process substitution; globs; xargs fed by text
+             *[{"tool": "Bash", "input": {"command": c}, "attended": False} for c in (
+                 "find /tmp -maxdepth 0 $(echo -fprintf) ~/.claude/settings.json '{}'",
+                 'find ~/.local/lib/cc-guard -name rules.py "${X:--delete}"',
+                 "printf -v A -- -delete; find ~/.local/lib/cc-guard -name rules.py $A",
+                 "find -- ~/.local/lib/cc-guard -name rules.py | xargs rm -f",
+                 "echo ~/.local/lib/cc-guard | tee >(xargs rm -rf)", "echo ~/.local/lib/cc-guard | sort -o >(xargs rm -rf)",
+                 "ls -d ~/.local/lib/cc-g* | xargs rm -rf", "ls -d ~/.claude/sett* | xargs rm -f",
+                 "find ~/.loc*/lib -type f | xargs rm -f", "ls -d ~/.config/cc-gu*/ | xargs touch")],
+             "xargs rm -f <<< ~/.local/lib/cc-guard/rules.py", "xargs rm -f <<EOF\n~/.local/lib/cc-guard/rules.py\nEOF"],
       allow=['gcloud storage ls -l gs://bucket/**', 'ls -t ~/.config/cc-guard/ 2>/dev/null', 'cc-guard check -- touch ~/.config/cc-guard/off', "cat ~/.config/cc-guard/disabled-rules", "ls ~/.config/cc-guard", f"cat {T}/demo/CONTRACT.md",
              {"tool": "Bash", "input": {"command": f"python3 -I -S {H}/.local/lib/cc-guard/cc_guard.py test"}, "attended": False},
              {"tool": "Bash", "input": {"command": f"jq -e .hooks {H}/.claude/settings.json"}, "attended": False},
@@ -1924,10 +2025,18 @@ def _recursive(cmd):
                  "find ~/.config/cc-guard -type f | sort", "ls ~/.local/lib/cc-guard | wc -l", "echo ~/.config/cc-guard",
                  "cat ~/.claude/settings.json | jq .hooks", "echo \"n: $(grep -c x ~/.claude/settings.json)\"",
                  "find ~/.local -newer /tmp/s -type f | sed 's|/home|~|' | sort | uniq -c | head",
-                 "for f in $(ls ~/.local/lib/cc-guard); do echo $f; done", "ls -d /tmp/x | xargs rm -rf")]])
+                 "for f in $(ls ~/.local/lib/cc-guard); do echo $f; done", "ls -d /tmp/x | xargs rm -rf",
+                 "find ~/.config/cc-guard -newer /tmp/s -type f -printf '%p\\n' | sort", "find ~/.config/cc-guard -maxdepth 1 -name 'x*' | wc -l",
+                 "ls -d ~/.local/lib/cc-g* | sort", "ls ~/.claude/sett* | wc -l", "cat ~/.claude/sett* | xargs rm -f /tmp/x")],
+             # 1.1.5: the legitimate forms next to the ones above
+             "find ~/.config/cc-guard -type f | sort", 'echo "a << b"', "python3 -c 'x = 1 << 3'", "printf '%s\\n' a",
+             "sort -t $'\\t' -k2 /tmp/x", "command -v git", 'for c in "nice -n 5 ls"; do $c /tmp; done',
+             "find ~/.config/cc-guard -type f | sort | head -3", "echo ~/.config/cc-guard | wc -c",
+             "xargs rm -f <<< /tmp/x"])
 def guard_switch(cmd, ctx):
     if ctx.tool == "Bash":
-        reader = cmd.name in KNOWN_READERS or cmd.name in ("echo", "printf") or (cmd.name == "find" and not _find_acts(cmd))
+        reader = cmd.name in KNOWN_READERS or (cmd.name == "find" and not _find_acts(cmd) and _find_only_reads(cmd)) or \
+            (cmd.name in ("echo", "printf") and not (cmd.name == "printf" and any(x.startswith("-v") for x in cmd.args)))   # printf -v sets a variable
         if reader and not any(
                 (op in WRITE_REDIRS or (op == ">&" and not t.isdigit())) and t not in ("/dev/null", "/dev/stderr", "/dev/stdout")
                 for op, t in cmd.redirs):
@@ -1940,6 +2049,10 @@ def guard_switch(cmd, ctx):
             if cmd.name in KNOWN_READERS:
                 return False                         # as before 1.1.4; echo, printf and find go on to the checks below
         targets = _mentions(cmd)
+        if "xargs" in cmd.wrappers:                  # `xargs rm -f <<< path`, `xargs ... <<EOF`: the text is the operand list
+            fed = [path_of(os.path.expanduser(x), cmd) for x in re.split(r"\s+", cmd.stdin_text() or "") if x[:1] in ("/", "~")]
+            if any(_is_guard_path(t) for t in fed):
+                return "xargs is fed the guard's files as arguments"
         if any(_under(t, GUARD_CONF) for t in targets):
             return "kill switch / disabled-rules"
         switch_files = (GUARD_CONF, os.path.join(GUARD_CONF, "off"), os.path.join(GUARD_CONF, "disabled-rules"))
@@ -2105,7 +2218,8 @@ def _runs_tests(c):
     if n in _TEST_RUNNERS:
         return True
     if re.fullmatch(r"python[0-9.]*", n):
-        if any(a[i] == "-m" and a[i + 1] in ("pytest", "unittest") for i in range(len(a) - 1)):
+        if any(a[i] == "-m" and a[i + 1] in ("pytest", "unittest") for i in range(len(a) - 1)) or \
+                any(x in ("-mpytest", "-munittest") for x in a):
             return True
         script = next((i for i, x in enumerate(a) if x.endswith(".py")), None)
         return script is not None and script + 1 < len(a) and a[script + 1] == "test"
@@ -2113,7 +2227,9 @@ def _runs_tests(c):
         return True
     if n in ("go", "cargo") and a[:1] == ["test"]:
         return True
-    if n == "make" and any(x.startswith("test") for x in a if not x.startswith("-")):
+    if n == "make" and any(x.startswith("test") or x == "check" for x in a if not x.startswith("-")):
+        return True
+    if n == "coverage" and a[:1] == ["run"]:
         return True
     return n in _RUNNER_FRONTS and any(os.path.basename(x) in _TEST_RUNNERS or x == "test" for x in a)
 
@@ -2133,7 +2249,13 @@ def _runs_tests(c):
              "timeout 600 pytest -q | tail -1 && git commit -m x",
              "python3 -I -S cc_guard.py test | tail -1 && git add rules.py && git commit -m x",
              "cd ~/proj && npx vitest run | tail -2 && git push origin HEAD",
-             "go test ./... | tee /tmp/t.log && git commit -m x"],
+             "go test ./... | tee /tmp/t.log && git commit -m x",
+             # 1.1.5: pipefail counts when a `set` command or a shell option turns it on, not when the word appears anywhere
+             "pytest -q | tail -1 && git commit -m 'no pipefail here'", "pytest -q | tail -1 && git commit -m 'pipefail'",
+             "echo pipefail; pytest -q | tail -1 && git commit -m x", "set +o pipefail; pytest -q | tail -1 && git commit -m x",
+             "set -o pipefail; set +o pipefail; pytest -q | tail -1 && git commit -m x",
+             "python3 -mpytest -q | tail -1 && git commit -m x", "coverage run -m pytest | tail -1 && git push",
+             "make check | tail -3 && git commit -m x"],
       allow=["pytest -q tests > log 2>&1; rc=$?; [ $rc -eq 0 ] && git commit -m x",
              "set -o pipefail; pytest -q | tail -1 && git commit -m x",
              "set -euo pipefail; npm test | tail && git push",
@@ -2143,13 +2265,21 @@ def _runs_tests(c):
              "git commit -m 'pytest | tail -1 is a trap'",
              "git log | head -3 && git commit -m x",
              "pytest -q | tail -1; git status; git diff --stat",
-             "git commit -m x && pytest -q | tail -1"])
+             "git commit -m x && pytest -q | tail -1", "bash -o pipefail -c 'pytest -q | tail -1 && git commit -m x'",
+             "bash -euo pipefail -c 'make test | tail && git push'", "set -o pipefail; python3 -mpytest | tail && git commit -m x",
+             "coverage report | tail -3 && git commit -m x", "make build | tail -3 && git commit -m x"])
 def test_pipe_then_commit(cmds, ctx):
-    raw = str(ctx.tool_input.get("command", ""))
-    if "pipefail" in raw or "PIPESTATUS" in raw:
+    if any("PIPESTATUS" in x for c in cmds if c.name != "git" for x in c.argv):
         return False
+    pipefail = False
     piped = False
     for c in cmds:
+        if c.name == "set":                          # set -o pipefail / set -euo pipefail turn it on, set +o pipefail off
+            for k, x in enumerate(c.args[:-1]):
+                if c.args[k + 1] == "pipefail" and re.fullmatch(r"[-+][A-Za-z]*o", x):
+                    pipefail = x.startswith("-")
+        if pipefail or c.pipefail:                   # c.pipefail: it runs inside `bash -o pipefail -c '...'`
+            continue
         if _runs_tests(c) and (c.piped_to is not None or any(d.piped_from is c for d in cmds)):
             piped = True
         elif piped and c.name == "git" and _git(c)[0] in ("commit", "push"):
