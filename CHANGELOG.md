@@ -1,5 +1,56 @@
 # Changelog
 
+## 1.1.5
+
+### Fixed
+
+- `command` and `builtin` no longer hide `cd`, `pushd` and `export` from the parser. `command cd ~/data && rm -rf index`,
+  `builtin cd ...` and `command export D=~/.ssh; rm -rf $D` passed (the plain forms were refused), because only the first
+  word was looked at. `env --chdir=DIR cmd` and `env -CDIR cmd` now set the directory too (`env -C DIR` and
+  `env --chdir DIR` already did). `command -v` and `command -V` stay lookups that run nothing.
+- A heredoc written inside the string of `bash -c`, `sh -c` or `eval` belongs to that string.
+  `bash -c 'cat <<EOF | sh\nrm -rf ~/.ssh\nEOF'` passed: the `<<EOF` inside the quotes opened a heredoc of the outer
+  command, whose terminator never matched, so everything after it, the `rm` included, was read as heredoc text.
+- A `<<` inside quotes, `$'...'` or a comment opens no heredoc. `echo "a << b"`, `grep '<<EOF' f` and
+  `git commit -m "use <<EOF"` swallowed the next lines as a heredoc body, so a command on the next line passed unseen.
+- `$'...'` is decoded and `$"..."` is read as a quoted string. `touch ~/.config/cc-guar$'d'/off` and
+  `rm -rf ~/.s$'s'h` passed: the word was read as `cc-guar$d`.
+- `~+` is `$PWD` and `~-` is `$OLDPWD` (known when the command did the `cd` itself). `touch ~+/.config/cc-guard/off` and
+  `cd ~/.ssh; cd /tmp; rm -rf ~-` passed: `~+` stayed a literal word and `~-` was read as the home directory of a user
+  named `-`.
+- A NUL byte in a word is dropped before the command is judged, as bash drops it. `rm -rf ~/.ssh\x00` passed: resolving
+  the path raised `ValueError`, and the rule that raised was skipped. The path helpers no longer raise on one, and a unit
+  test runs every `block` example with a NUL in the middle and at the end.
+- `sudo-timeout` fires when any `timeout` follows a `sudo`. `timeout 60 sudo timeout 10 ls /root` passed: the rule
+  compared against the first `timeout`, the outer one.
+- Tokenizing 100,000 backticks and skipping a run of 100,000 `{ ` take under a second (the hook has a 20 second timeout
+  and fails open). In 1.1.4 the time grew with the square of the run: 50,000 backticks took 5.7 seconds and 50,000 `{ `
+  took 5.0, because the word being built was copied once per substitution and the keyword list was sliced once per brace.
+- A loop variable with several values is not split in program position, and an `IFS` set in the command is honoured.
+  `for J in 'echo x' 'touch ~/.config/cc-guard/off'; do $J; done` and
+  `IFS=,; J="touch,$HOME/.config/cc-guard/off"; $J` passed: the first value was taken as the whole command, and the
+  `touch` was never judged.
+- `guard-switch`: a `find` is a reader only when every word is literal and every primary is a known test or stdout
+  printer. An action hidden in a word bash expands later passed: `find ... $(echo -fprintf) ...`,
+  `find ... "${X:--delete}"`, `find ... $A`. A `find` with a `$` or a backtick in a word, or an unknown primary, is judged
+  as the program it may be, so a `find ~/.config/cc-guard -newer $F` now asks. `find -- DIR` reads `DIR` as a root, both
+  here and in the delete targets (`cd /tmp && find -- ~/.ssh -type f -delete` passed).
+- `guard-switch`: `printf -v NAME ...` sets a variable and is no longer exempt as a printer. `printf -v f %s
+  ~/.config/cc-guard; touch "$f/off"` passed.
+- `guard-switch`: a process substitution on a pipe stage is not text. `echo ~/.local/lib/cc-guard | tee >(xargs rm -rf)`
+  and `... | sort -o >(xargs rm -rf)` passed: the lines reach a command.
+- `guard-switch`: a glob written as a path that can name the guard's files counts as naming them. `ls -d
+  ~/.local/lib/cc-g* | xargs rm -rf` and `ls -d ~/.claude/sett* | xargs rm -f` passed in an unattended session: globs
+  were not judged where a reader's output feeds another command. `~/.config/cc-gu*/`, `~/.loc*/lib` and `~/.claude/sett*`
+  are caught; `~/*.txt` and `~/.cache/*` are not.
+- `guard-switch`: `xargs` fed by text on its own line is judged. `xargs rm -f <<< ~/.local/lib/cc-guard/rules.py` and the
+  same with a heredoc passed: the paths were not arguments of the `rm` the parser saw.
+- `test-pipe-then-commit` takes `pipefail` from a parsed `set -o pipefail` (or `set -euo pipefail`) or from a shell's
+  `-o pipefail` option, not from the word anywhere in the command. `pytest -q | tail -1 && git commit -m 'pipefail'`
+  and `echo pipefail; pytest | tail && git commit` passed, and so did `set +o pipefail; pytest | tail -1 && git commit`.
+  `set +o pipefail` turns it off again. `PIPESTATUS` counts only in the arguments of a command other than `git`.
+- `test-pipe-then-commit` knows `python3 -mpytest`, `coverage run ...` and `make check` as test suites.
+
 ## 1.1.4
 
 ### Fixed

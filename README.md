@@ -168,7 +168,7 @@ must not:
 
 ```
 $ python3 cc_guard.py test
-cc-guard test: 1068/1068 examples ok, 57 rules, 0 failure(s)
+cc-guard test: 1183/1183 examples ok, 57 rules, 0 failure(s)
 ```
 
 The unit tests cover the hook's input and output, the parser, the config, rules of your own, a real
@@ -177,10 +177,10 @@ git repository for the work-tree probe, and the two companions:
 ```
 $ python3 -m unittest -q test_cc_guard
 ----------------------------------------------------------------------
-Ran 64 tests in 26.680s
+Ran 86 tests in 42.514s
 
 OK
-cc-guard test: 1068/1068 examples ok, 57 rules, 0 failure(s)
+cc-guard test: 1183/1183 examples ok, 57 rules, 0 failure(s)
 ```
 
 `check` shows what the hook would say about one command. A denied or asked command exits with code 3:
@@ -233,7 +233,7 @@ Every decision is logged by rule id. The command itself is not logged, only a ha
 
 ```
 $ python3 cc_guard.py status
-cc-guard 1.1.4, last 1 day(s): on; 57 rules (0 off, 1 changed); hook errors (failed open): 0
+cc-guard 1.1.5, last 1 day(s): on; 57 rules (0 off, 1 changed); hook errors (failed open): 0
       1  deny  attended   pkill-pgrep-f
 ```
 
@@ -272,8 +272,8 @@ This run used a throwaway home directory, to show what it does:
 $ HOME=/tmp/ccg-demo/fake-home ./install.sh
 
 OK
-cc-guard test: 1068/1068 examples ok, 57 rules, 0 failure(s)
-cc-guard test: 1068/1068 examples ok, 57 rules, 0 failure(s)
+cc-guard test: 1183/1183 examples ok, 57 rules, 0 failure(s)
+cc-guard test: 1183/1183 examples ok, 57 rules, 0 failure(s)
 installed b212aa1 2026-12-07T16:12:43Z -> /tmp/ccg-demo/fake-home/.local/lib/cc-guard
 $ ls /tmp/ccg-demo/fake-home/.local/lib/cc-guard /tmp/ccg-demo/fake-home/.local/bin
 /tmp/ccg-demo/fake-home/.local/bin:
