@@ -29,6 +29,7 @@ import json
 import os
 import re
 import shlex
+import stat
 import sys
 import time
 
@@ -389,7 +390,7 @@ def _match_paren(s: str, i: int, case=True, seen=None) -> int:
 
 
 REDIR_OPS = ("&>>", "&>", ">>", ">|", ">&", "<&", "<<<", "<<-", "<<", "<>", ">", "<")
-CTRL_OPS = ("&&", "||", "|&", ";;", ";", "|", "&", "(", ")")
+CTRL_OPS = ("&&", "||", "|&", ";;&", ";;", ";&", ";", "|", "&", "(", ")")
 
 
 _ANSI_C = {"n": "\n", "t": "\t", "r": "\r", "a": "\a", "b": "\b", "e": "\x1b", "E": "\x1b", "f": "\f", "v": "\v"}
@@ -2027,8 +2028,16 @@ def _append(name: str, line: str):
                 os.replace(path, path + ".1")
         except OSError:
             pass
-        with open(path, "a") as f:
-            f.write(line.rstrip("\n") + "\n")
+        flags = os.O_WRONLY | os.O_APPEND | os.O_CREAT
+        for extra in ("O_NOFOLLOW", "O_NONBLOCK", "O_CLOEXEC"):               # not all of them exist on Windows
+            flags |= getattr(os, extra, 0)
+        fd = os.open(path, flags, 0o600)
+        try:
+            st = os.fstat(fd)
+            if stat.S_ISREG(st.st_mode) and (not hasattr(os, "getuid") or st.st_uid == os.getuid()):      # a FIFO here would block the hook
+                os.write(fd, (line.rstrip("\n") + "\n").encode("utf-8", "replace"))
+        finally:
+            os.close(fd)
     except Exception:
         pass
 

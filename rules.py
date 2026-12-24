@@ -431,7 +431,7 @@ def _protected_any(cmd, ctx, decision):
       "this deletes, moves away, truncates or replaces live state",
       "leave it; if it really must go, a human does it (the paths are listed under protected_paths in the config)",
       "happened to us: a 'cache' cleanup deleted a live search index",
-      block=["(case $x in a) cd /tmp;; esac); rm -rf .ssh", "for p in ls rm; do /bin/$p -rf ~/.ssh; done",
+      block=["(case $x in a) cd /tmp;; esac); rm -rf .ssh", '(X="-rf $HOME/.ssh"; case $x in a) ls;& b) ls;; esac; rm $X)', "for p in ls rm; do /bin/$p -rf ~/.ssh; done",
              'for p in ls rm; do bash -c "$p -rf ~/.ssh"; done', "(for p in ls rm; do case $p in r*) echo;; esac; $p -rf ~/.ssh; done)",
              '(X="-rf $HOME/.ssh"; case $x in a) ls;; esac; rm $X)', 'echo "$(case $a in x) case $b in y) rm -rf ~/.ssh;; esac;; esac)"',
              'echo "$(grep -c case in)"; rm -rf ~/.ssh', 'echo "$(case $a in (x) ls;; esac)"; rm -rf ~/.ssh', "for s in bash sh; do $s <<< 'rm -rf ~/.ssh'; done", '(command cd /tmp); rm -rf .ssh', '(cd /tmp && ls); rm -rf .ssh', "for p in " + " ".join(f"ls{i}" for i in range(39)) + " rm; do $p -rf ~/.ssh; done", "xargs rm -rf <<< '" + "a " * 300 + f"{H}/.ssh'", 

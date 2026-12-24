@@ -898,6 +898,17 @@ class Review115(unittest.TestCase):
 class Parser115Constructs(unittest.TestCase):
     """Constructs the guard read differently from bash. The older reading is judged beside the newer one."""
 
+    @unittest.skipUnless(hasattr(os, "mkfifo"), "no FIFOs here")
+    def test_a_fifo_in_place_of_the_log_does_not_block(self):
+        with tempfile.TemporaryDirectory() as d, unittest.mock.patch.object(G, "STATE_DIR", d):
+            os.mkfifo(os.path.join(d, "decisions.jsonl"))
+            t0 = time.monotonic()
+            G._append("decisions.jsonl", "x")
+            G._append("errors.log", "y")
+            self.assertLess(time.monotonic() - t0, 2)
+            with open(os.path.join(d, "errors.log")) as f:
+                self.assertEqual(f.read(), "y\n")
+
     def test_every_value_of_a_long_for_list_is_judged(self):
         for n in (31, 32, 33, 60, 500):
             raw = "for d in " + " ".join("/tmp/a%d" % i for i in range(n)) + " ~/.ssh; do rm -rf $d; done"
