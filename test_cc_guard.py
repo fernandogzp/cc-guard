@@ -776,7 +776,7 @@ class Parser115(unittest.TestCase):
         self.assertEqual(a.args, ["~-", a.cwd])                    # ~+ is $PWD; ~- ($OLDPWD) is unknown without a cd
         self.assertEqual(self.cmds("cd /tmp; cd /var; ls ~-/x ~+/y")[-1].args, ["/tmp/x", "/var/y"])
         self.assertEqual(self.cmds("touch ~+/.config/x", "/srv")[0].args, ["/srv/.config/x"])
-        self.assertEqual(self.cmds("ls ~root/x ~bob ~/y")[0].args, ["/root/x", "/home/bob", H + "/y"])
+        self.assertEqual(self.cmds("ls ~root/x ~bob ~/y")[0].args, ["/root/x", os.path.join(os.path.dirname(H), "bob"), H + "/y"])
 
     def test_ansi_c_and_translated_strings_are_decoded(self):
         self.assertEqual(self.cmds("touch ~/.config/cc-guar$'d'/off")[0].args, [H + "/.config/cc-guard/off"])
@@ -829,7 +829,7 @@ class Parser115(unittest.TestCase):
 
     def test_path_globs_that_can_name_the_guards_files(self):
         import rules as R
-        for w in ("~/.config/cc-gu*/", "~/.loc*/lib", "~/.claude/sett*", "~/.local/lib/cc-g*", "/home/*/.config/cc-guard",
+        for w in ("~/.config/cc-gu*/", "~/.loc*/lib", "~/.claude/sett*", "~/.local/lib/cc-g*", os.path.dirname(H) + "/*/.config/cc-guard",
                   "--x=~/.claude/sett*", "~/.l*/*/cc-guard"):
             self.assertTrue(R._guard_path_globs(self.cmds(f"ls -d {w}")[0]), w)
         for w in ("~/*.txt", "~/.cache/*", "/tmp/cc-g*", "~/.config/other*", "~/.claude/projects/*", "*.py", "x*"):
@@ -1006,7 +1006,9 @@ class Parser115Constructs(unittest.TestCase):
         def denied(s, forced=None, rule=None):
             ctx = G.Ctx(tool="Bash", tool_input={"command": s}, cwd=H, attended=False, fixtures={})
             switch = dict(G._LEGACY) if forced is None else Forced(on=forced, used=0)
-            with unittest.mock.patch.object(G, "_LEGACY", switch):
+            isdir = os.path.isdir                  # CDPATH looks for the directory: this machine may have no ~/.ssh
+            with unittest.mock.patch.object(G, "_LEGACY", switch), \
+                    unittest.mock.patch.object(os.path, "isdir", lambda p: str(p) in (H + "/.ssh", "/usr/lib") or isdir(p)):
                 hits = G.evaluate(ctx, disabled=set(), strict=False)
             return rule in [h.rule.id for h in hits] if rule else G.verdict(hits, False)[0] == "deny"
 
