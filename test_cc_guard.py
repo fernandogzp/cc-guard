@@ -1009,7 +1009,7 @@ class Parser115Constructs(unittest.TestCase):
                 # the rule that the old reading alone gives for one command and the new reading alone for the other
                 rule = {"coproc": "guard-switch", "time": "guard-switch", "exec": "guard-switch", "cdpath": "guard-switch", "realpath": None}.get(name, "protected-delete")
                 if name == "realpath":
-                    self.assertEqual([denied(old_only), denied(old_only, True), denied(old_only, False)], [True, True, False], old_only)
+                    self.assertEqual([denied(old_only), denied(old_only, True), denied(old_only, False)], [True, True, True], old_only)   # as written too
                     self.assertEqual([denied(new_only), denied(new_only, True), denied(new_only, False)], [True, False, True], new_only)
                     continue
                 self.assertEqual([denied(old_only, f, rule) for f in (None, True, False)], [True, True, False], old_only)
@@ -1093,6 +1093,10 @@ class GuardSwitchExemptions115(unittest.TestCase):
                 decision, ids = self.judge(r["command"].replace("{HOME}", H), r["attended"])
                 self.assertIn(decision, ("deny", "ask"))
                 self.assertIn(r["rule"], ids)
+
+    def test_words_fed_to_xargs_do_not_replace_the_command_as_written(self):
+        for cmd in ("xargs cp /tmp/x ~/.ssh/id_ed25519 <<< /tmp/k", "xargs rm -f <<< ~/.ssh/id_ed25519"):
+            self.assertIn("protected-delete", self.judge(cmd, True)[1], cmd)
 
     def test_a_long_word_after_alias_is_read_in_time(self):
         raw = "cat > /tmp/x.md <<'EOF'\nalias " + "a" * 40000 + "\nEOF\ndu -sh ~/.config/cc-guard"

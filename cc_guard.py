@@ -1831,17 +1831,22 @@ def evaluate(ctx: Ctx, rules=None, disabled=None, strict=None):
             if skipped:
                 readings.append((read(True, True), True))
         seen = set()
-        for cmds, legacy in readings:
+        for cmds, legacy, *as_written in readings:        # the loop also reaches the entries it appends
             _LEGACY["on"] = legacy                   # rules call stdin_text() and tokenize() while they judge
-            for c in cmds:                                   # `xargs rm -rf <<< "$HOME/x"`, `xargs rm <<EOF`: the text is the operand
-                if "xargs" in c.wrappers and c.argv:         # list, so every rule sees the words as the arguments they become
+            fed_cmds = list(cmds)                    # `xargs rm -rf <<< "$HOME/x"`, `xargs rm <<EOF`: the text is the operand
+            for k, c in enumerate([] if as_written else cmds):   # list, so every rule sees the words as the arguments they become
+                if "xargs" in c.wrappers and c.argv:
                     try:
                         fed = (c.stdin_text() or "").split()[:200]
                         if fed:
-                            c.argv = list(c.argv) + [expand(w, {"HOME": HOME, "PWD": c.cwd}) for w in fed]
+                            fed_cmds[k] = copy.copy(c)
+                            fed_cmds[k].argv = list(c.argv) + [expand(w, {"HOME": HOME, "PWD": c.cwd}) for w in fed]
                     except Exception:
                         if strict:
                             raise
+            if any(a is not b for a, b in zip(cmds, fed_cmds)):
+                readings.append((cmds, legacy, True))      # ...and as written: added words can turn a target into a source
+                cmds = fed_cmds
             for r in rules:
                 decision = overrides.get(r.id, r.decision)
                 if r.id in disabled or decision not in SEVERITY or "Bash" not in r.tools or r.id in seen:
