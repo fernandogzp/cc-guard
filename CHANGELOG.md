@@ -26,23 +26,21 @@
 - Tokenizing 100,000 backticks and skipping a run of 100,000 `{ ` take under a second (the hook has a 20 second timeout
   and fails open). In 1.1.4 the time grew with the square of the run: 50,000 backticks took 5.7 seconds and 50,000 `{ `
   took 5.0, because the word being built was copied once per substitution and the keyword list was sliced once per brace.
-- A loop variable with several values in program position is one command per value, and an `IFS` set in the command is
+- A loop variable with several values in program position is one command per value (up to 256 values; past that the
+  command is asked about), and an `IFS` set in the command is
   honoured. `for J in 'echo x' 'touch ~/.config/cc-guard/off'; do $J; done` and `IFS=,; J="touch,$HOME/.config/cc-guard/off"; $J`
   passed. `for p in ls rm; do $p -rf ~/.ssh; done` was judged as `ls` alone.
 - Every value of a long `for` list is judged. A list of 33 values or more was not expanded at all, so
   `for d in a1 a2 ... a32 ~/.ssh; do rm -rf $d; done` passed, in 1.1.4 too. Past 4,096 expanded words in one command the
   command is asked about.
-- A quote opened inside backticks no longer hides what follows: an apostrophe in there hid a heredoc and the `rm` after
-  it. A `<<` that the guard reads as quoted text is now also judged as a heredoc, and a refusal from either reading stands.
-- A few thousand open substitutions no longer take many seconds: the quote state was copied on every line. Past 200 open
-  at once the command is asked about.
-- Substitutions inside arithmetic are judged (`: $(( $(rm -rf ~/.ssh) 0 ))`), and `$((cmd); cmd)` is read as the command
-  substitution it is.
-- Brace sequences (`{1..3}`, `{a..c}`) expand, within a budget; past it the command is asked about.
-- `coproc`, `time -p`, `time -o FILE`, `exec -a NAME`, `popd`, `CDPATH`, `env` option clusters and `env -S` are read as
-  bash and env read them. A variable that holds several words is split for `rm`, `mv`, `cp`, `kill` and a few others.
-  What `realpath` and `readlink -f` print reaches `xargs`, and words fed to `xargs` on the command line count as its
-  arguments for every rule. `docker compose -f FILE exec` is an exec. Where a command uses
+- A substitution inside unquoted arithmetic is judged (`: $(( $(rm -rf ~/.ssh) 0 ))` passed), and `$((cmd); cmd)` is read
+  as the command substitution it is.
+- Brace sequences (`{1..3}`, `{a..c}`) expand: `rm -rf ~/.ss{h..h}` passed. A word that would give more than 64 results
+  stays as written, with no question. One command may expand 2,048 sequence values in all; past that it is asked about.
+- `coproc`, `time -p`, `time -o FILE`, `exec -a NAME`, `popd`, `CDPATH`, `env` option clusters and `env -S` are read more
+  as bash and env read them. A variable that holds several words is split for `rm`, `mv`, `cp`, `kill` and a few others.
+  What `realpath` and `readlink -f` print reaches `xargs`, and words fed to `xargs` by a here-string, a heredoc or
+  `echo` count as its arguments for every rule (up to 4,096 words; past that the command is asked about). `docker compose -f FILE exec` is an exec. Where a command uses
   one of these readings, the older reading is judged as well and a refusal from either stands.
 - `print-secrets`: `2>/dev/null` and `2>file` move only the errors. `cat ~/.ssh/id_ed25519 2>/dev/null` passed, in 1.1.4
   too.
@@ -52,12 +50,8 @@
   goes. `cat ~/.ssh/id_ed25519 | cut -d= -f1` and `sed 's/TOKEN=.*/x/' .env` passed.
 - `print-secret-env` treats a bare `set`, `export -p` and `declare -x` like `env`.
 - A very long pipe no longer ends `print-secrets` or `print-secret-env` with a recursion error, which skipped the rule.
+- What a `( ... )` changes ends with it. `(cd /tmp && ls); rm -rf .ssh` passed: the `rm` was judged in `/tmp`.
 - `guard-switch`: a name the command defines as a function or alias is not trusted as the reader of that name.
-
-### Changed
-
-- `guard-switch` asks less on an ordinary command line: `du` is a reader, a `**` inside quoted note text that `sed` or
-  `printf` writes to a `.md` file is text, and a `sed` address range may end in `+N` or `~N`.
 - `guard-switch`: a `find` is a reader only when every word is literal and every primary is a known test or stdout
   printer. An action hidden in a word bash expands later passed: `find ... $(echo -fprintf) ...`,
   `find ... "${X:--delete}"`, `find ... $A`. A `find` with a `$` or a backtick in a word, or an unknown primary, is judged
@@ -70,7 +64,7 @@
 - `guard-switch`: a glob written as a path that can name the guard's files counts as naming them. `ls -d
   ~/.local/lib/cc-g* | xargs rm -rf` and `ls -d ~/.claude/sett* | xargs rm -f` passed in an unattended session: globs
   were not judged where a reader's output feeds another command. `~/.config/cc-gu*/`, `~/.loc*/lib` and `~/.claude/sett*`
-  are caught; `~/*.txt` and `~/.cache/*` are not.
+  are caught; `~/*.txt` and `~/.cache/*` are not. `ls -d ~/.claude/settings.l* | xargs rm -f` is caught too.
 - `guard-switch`: `xargs` fed by text on its own line is judged. `xargs rm -f <<< ~/.local/lib/cc-guard/rules.py` and the
   same with a heredoc passed: the paths were not arguments of the `rm` the parser saw.
 - `test-pipe-then-commit` takes `pipefail` from a parsed `set -o pipefail` (or `set -euo pipefail`) or from a shell's
@@ -78,6 +72,13 @@
   and `echo pipefail; pytest | tail && git commit` passed, and so did `set +o pipefail; pytest | tail -1 && git commit`.
   `set +o pipefail` turns it off again. `PIPESTATUS` counts only in the arguments of a command other than `git`.
 - `test-pipe-then-commit` knows `python3 -mpytest`, `coverage run ...` and `make check` as test suites.
+
+### Changed
+
+- `guard-switch` asks less on an ordinary command line: `du` is a reader, a `**` inside quoted note text that `sed` or
+  `printf` writes to a `.md` file is text, and a `sed` address range may end in `+N` or `~N`.
+- The hook answers within 10 seconds of starting to judge: past that it says "ask" ("deny" when nobody is there). Claude
+  Code lets a call run when a hook times out, so a slow judgement was a silent pass.
 
 ## 1.1.4
 

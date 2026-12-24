@@ -307,13 +307,16 @@ def _new() -> bool:
 _CASE_WORD = re.compile(r"(?:case|esac|in)(?![A-Za-z0-9_./-])")
 
 
+_BEFORE_COMMAND = re.compile(r"(?:^|[(;&|\n{`]|(?<![\w./-])(?:do|then|else|elif|if|while|until|!))[ \t]*$")
+
+
 def _match_paren(s: str, i: int, case=True, seen=None) -> int:
     """s[i] == '(' -> index of its matching ')' (quote-aware), or len(s). Knows `$'...'` (where \\' is an escaped quote),
     backticks, and that the `)` of a case pattern (`case x in a) ...;; esac`) closes nothing. case=False: arithmetic, where `case`
     and `in` are variable names. `seen` collects {open: close} for every paren passed, so nested ones need no second scan."""
     depth, j, n = 0, i, len(s)
     opened = []
-    cases, pattern = 0, False
+    cases, pattern, word = 0, False, False              # word: `case` was read, its `in` was not
     while j < n:
         c = s[j]
         if c == "\\":
@@ -338,6 +341,9 @@ def _match_paren(s: str, i: int, case=True, seen=None) -> int:
         if c == "`":                                    # a backtick substitution: skip to its end (\` is escaped inside)
             j = _backtick_end(s, j + 1) + 1
             continue
+        if c == "(" and cases and pattern and re.search(r"(?:\bin|;;&?|;&)\s*$", s[max(0, j - 40):j]) and _new():
+            j += 1                                      # `case x in (a) ...`: this one belongs to the pattern
+            continue
         if c == "(":
             depth += 1
             if seen is not None:
@@ -345,7 +351,7 @@ def _match_paren(s: str, i: int, case=True, seen=None) -> int:
         elif c == ")":
             if seen is not None and opened:
                 seen[opened.pop()] = j
-            if cases and pattern:
+            if cases and pattern and _new():            # (counted: the reading without `case` is judged as well)
                 pattern = False                         # the `)` that ends a case pattern
             else:
                 depth -= 1
@@ -358,10 +364,10 @@ def _match_paren(s: str, i: int, case=True, seen=None) -> int:
             m = _CASE_WORD.match(s, j)
             if m:
                 w = m.group(0)
-                if w == "case":
-                    cases += 1
-                elif w == "in" and cases:
-                    pattern = True
+                if w == "case" and _BEFORE_COMMAND.search(s[max(0, j - 40):j]):    # `grep -c case in` is not a case statement
+                    cases, word = cases + 1, True
+                elif w == "in" and cases and word:
+                    pattern, word = True, False
                 elif w == "esac" and cases:
                     cases -= 1
                     pattern = False
@@ -725,6 +731,7 @@ class Cmd:
         self.consumers = []               # when captured: the commands whose words hold that $(...) or <(...)
         self.piped_opaque = False         # the next pipe stage is code the parser did not expose: ( ... ), sh -c '...'
         self.heredocs = []                # bodies of the heredocs this command reads (<<EOF ... EOF)
+        self.of_loop = False              # one of the commands a loop variable in program position stands for (`do $J x; done`)
         self.xtrace = False               # runs in a shell started with -x (bash -xc '...'): every line is echoed
         self.pipefail = False             # runs in a shell started with -o pipefail (bash -o pipefail -c '...')
         self.in_exec = False              # written inside the string of `docker exec c sh -c '...'`: it runs in the container
@@ -829,6 +836,7 @@ class _SeqValues(list):
     """The values of a `for` loop whose list was written with a brace sequence."""
 
 
+_MANY_MAX = 256                         # values of a loop variable that stands as the program: one command each; more: opaque
 _LIST_BUDGET = 4096                     # words that long `for` lists may add to one command; past it the command is opaque
 _LIST = {"left": _LIST_BUDGET, "over": False}
 
@@ -953,7 +961,7 @@ def unwrap(words, cwd, vars_, depth, writes=None):
             i += 1
         ifs = vars_.get("IFS") if isinstance(vars_.get("IFS"), str) else None
         if i < len(words) and (re.search(r"\s", words[i]) or (ifs and any(ch in words[i] for ch in ifs))) and any(
-                v == words[i] or (isinstance(v, list) and v == [words[i]]) for k, v in vars_.items() if k != "IFS"):
+                v == words[i] or (isinstance(v, list) and (v == [words[i]] or _LEGACY["on"] and words[i] in v)) for k, v in vars_.items() if k != "IFS"):
             # `X="rm -rf"; $X dir`: bash word-splits an unquoted expansion in the program position, so the program is the
             # first word of the value, not the whole value. Only a word that IS a variable's value, so a quoted name with a
             # space ("/opt/my tools/run") stays one program; and only the program word, never the arguments.
@@ -966,15 +974,18 @@ def unwrap(words, cwd, vars_, depth, writes=None):
         if i >= len(words):
             break
         many = next((v for k, v in vars_.items() if isinstance(v, list) and len(v) > 1 and words[i:i + len(v)] == v), None)
-        if many is not None and depth < 6:
+        if many is not None and depth < 6 and _new():
             # `for J in 'echo x' 'rm -rf dir'; do $J arg; done`: the loop runs one command per value. Each is parsed as its
             # own command (the value word-split, then the words that follow), so every rule judges the `rm` too.
             rest = words[i + len(many):]
-            for val in many[:32]:
+            if len(many) > _MANY_MAX:
+                _LIST["over"] = True
+            for val in many[:_MANY_MAX]:
                 a, c_cwd, w, inner = unwrap(val.split() + rest, cwd, {k: v for k, v in vars_.items() if v is not many}, depth + 1)
                 nested.extend(inner)
                 if a:
                     nested.append(Cmd(a, val.split() + rest, c_cwd, [], wrappers + w))
+                    nested[-1].of_loop = True
             return [], cwd, wrappers, nested
         w0 = os.path.basename(words[i])
         if w0 == "sudo":
@@ -1289,9 +1300,14 @@ def parse(command: str, cwd: str, vars_=None, depth=0, bodies=None):
     seg_words, seg_redirs, seg_heredocs = [], [], []
     prev_cmd, pipe_pending = None, False
     dirstack = []                                  # the directories pushd left behind, for popd
+    alts = []                                      # a loop with several programs: the commands beside prev_cmd whose output is piped on
+    shells = []                                    # (cwd, variables) to go back to when a `( ... )` ends
 
     def close(op):
-        nonlocal seg_words, seg_redirs, seg_heredocs, cwd, prev_cmd, pipe_pending
+        nonlocal seg_words, seg_redirs, seg_heredocs, cwd, prev_cmd, pipe_pending, alts
+        if not pipe_pending:
+            alts = []
+        more = []
         words = seg_words
         redirs, heredocs = seg_redirs, seg_heredocs
         seg_words, seg_redirs, seg_heredocs = [], [], []
@@ -1392,6 +1408,14 @@ def parse(command: str, cwd: str, vars_=None, depth=0, bodies=None):
                 c.xtrace = c.xtrace or "xtrace" in wrappers
                 c.pipefail = c.pipefail or "pipefail" in wrappers
             out.extend(nested)
+            loop = [c for c in nested if c.of_loop and c.piped_from is None and not c.redirs] if not argv else []
+            for c in loop:                           # `for u in 'curl a' 'curl b'; do $u | bash; done`: each has the redirections and the pipe
+                c.redirs, c.heredocs = list(redirs), heredocs
+                c.piped_from = prev_cmd if pipe_pending else None
+                if c.name in ("bash", "sh", "zsh", "dash") and depth < 6 and not [a for a in c.args if not a.startswith("-")]:
+                    fed = c.stdin_text()
+                    if fed:
+                        out.extend(parse(fed, c_cwd, dict(vars_), depth + 1))
             if argv and os.path.basename(argv[0]) in ("bash", "sh", "zsh", "dash") and depth < 6:
                 for op, t in redirs:                 # bash <<< "cmd": a here-string fed to a shell is code
                     if op == "<<<" and t:
@@ -1409,6 +1433,16 @@ def parse(command: str, cwd: str, vars_=None, depth=0, bodies=None):
                     if prev_cmd.name in ("realpath", "readlink"):
                         _new()                        # its operands are read as what the next stage is fed
                 out.append(this)
+                for c in alts:                       # what the other values of a loop print reaches this stage too
+                    twin = copy.copy(this)
+                    twin.piped_from, c.piped_to = c, twin
+                    more.append(twin)
+                out.extend(more)
+            if loop:
+                if pipe_pending and prev_cmd is not None:
+                    prev_cmd.piped_to, prev_cmd.piped_opaque = loop[-1], True
+                this, more = loop[-1], loop[:-1][:64]
+        alts = more
         if this is None and pipe_pending and prev_cmd is not None:
             prev_cmd.piped_opaque = True              # its output goes into code that is not the next parsed stage
         prev_cmd = this
@@ -1431,6 +1465,14 @@ def parse(command: str, cwd: str, vars_=None, depth=0, bodies=None):
                 seg_redirs.append((val, target))
         else:
             close(val)
+            if val == "(":
+                shells.append((cwd, dict(vars_)))
+            elif val == ")" and shells:
+                old_cwd, old_vars = shells.pop()
+                if (old_cwd != cwd or old_vars != vars_) and _new():      # `(cd /tmp); rm -rf .ssh`: the rm runs where the line began
+                    cwd = old_cwd
+                    vars_.clear()
+                    vars_.update(old_vars)
         k += 1
     close(None)
     subst = ("$(...)", "<(...)", ">(...)")        # the placeholders the tokenizer leaves for command / process substitution
@@ -1854,7 +1896,10 @@ def evaluate(ctx: Ctx, rules=None, disabled=None, strict=None):
             for k, c in enumerate([] if as_written else cmds):   # list, so every rule sees the words as the arguments they become
                 if "xargs" in c.wrappers and c.argv:
                     try:
-                        fed = (c.stdin_text() or "").split()[:200]
+                        fed = (c.stdin_text() or "").split()
+                        if len(fed) > _LIST_BUDGET:
+                            fed, c.argv = [], ["__opaque__", "more words fed to xargs than the guard reads"]
+                            c.name = "__opaque__"
                         if fed:
                             fed_cmds[k] = copy.copy(c)
                             fed_cmds[k].argv = list(c.argv) + [expand(w, {"HOME": HOME, "PWD": c.cwd}) for w in fed]
@@ -1967,9 +2012,43 @@ def log_decision(ctx: Ctx, hits, decision):
 # that only watches Bash gets walked around without anyone meaning to.
 
 
+HOOK_DEADLINE = 10.0               # seconds; the hook timeout is 20 s and Claude Code lets the call run on a timeout
+
+
+def _arm_deadline(state):
+    """Past HOOK_DEADLINE with no verdict written: answer "ask" (unattended: "deny") and leave, so a slow judgement (a
+    huge command, a loaded machine, a blocked file) is a question and never a silent pass. -> a disarm function. Outside
+    the main thread, and where there is no SIGALRM: no deadline."""
+    try:
+        import signal
+
+        def late(*_):
+            if not state.get("written"):
+                state["written"] = True
+                out = hook_output("ask" if is_attended() else "deny",
+                                  "cc-guard could not judge this call within %.0f s (a very long command, or the machine "
+                                  "is overloaded) -> not judged is not allowed: shorten the command or run it again"
+                                  % HOOK_DEADLINE)
+                sys.stdout.write(json.dumps(out))
+                sys.stdout.flush()
+                _append("errors.log", time.strftime("%Y-%m-%dT%H:%M:%SZ ", time.gmtime()) + "hook deadline: answered ask")
+                os._exit(0)
+        previous = signal.signal(signal.SIGALRM, late)
+        signal.setitimer(signal.ITIMER_REAL, HOOK_DEADLINE)
+
+        def disarm():
+            signal.setitimer(signal.ITIMER_REAL, 0)
+            signal.signal(signal.SIGALRM, previous)
+        return disarm
+    except (ValueError, OSError, AttributeError, ImportError):
+        return lambda: None
+
+
 def main_hook(stdin_text: str) -> int:
     if os.path.exists(os.path.join(CONF_DIR, "off")):
         return 0
+    state = {"written": False}
+    disarm = _arm_deadline(state)
     try:
         data = json.loads(stdin_text or "{}")
         if not isinstance(data, dict):
@@ -1996,16 +2075,21 @@ def main_hook(stdin_text: str) -> int:
         hits = evaluate(ctx)
         decision, message = verdict(hits, ctx.attended)
         if decision:
-            log_decision(ctx, hits, decision)
             out = hook_output(decision, message)
-            if out:
+            state["written"] = True
+            if out:                                   # the answer goes out before anything else can block (the log)
                 sys.stdout.write(json.dumps(out))
+                sys.stdout.flush()
+            disarm()
+            log_decision(ctx, hits, decision)
         return 0
     except BaseException:                         # incl. SystemExit: exit 2 would BLOCK the tool call
         import traceback
         _append("errors.log", time.strftime("%Y-%m-%dT%H:%M:%SZ ", time.gmtime()) + traceback.format_exc()
                 .replace("\n", " | "))
         return 0                                  # fail open, loudly in errors.log
+    finally:
+        disarm()
 
 
 def _fixtures():

@@ -168,7 +168,7 @@ must not:
 
 ```
 $ python3 cc_guard.py test
-cc-guard test: 1271/1271 examples ok, 57 rules, 0 failure(s)
+cc-guard test: 1286/1286 examples ok, 57 rules, 0 failure(s)
 ```
 
 The unit tests cover the hook's input and output, the parser, the config, rules of your own, a real
@@ -177,10 +177,10 @@ git repository for the work-tree probe, and the two companions:
 ```
 $ python3 -m unittest -q test_cc_guard
 ----------------------------------------------------------------------
-Ran 101 tests in 59.079s
+Ran 103 tests in 70.670s
 
 OK
-cc-guard test: 1271/1271 examples ok, 57 rules, 0 failure(s)
+cc-guard test: 1286/1286 examples ok, 57 rules, 0 failure(s)
 ```
 
 `check` shows what the hook would say about one command. A denied or asked command exits with code 3:
@@ -272,8 +272,8 @@ This run used a throwaway home directory, to show what it does:
 $ HOME=/tmp/ccg-demo/fake-home ./install.sh
 
 OK
-cc-guard test: 1271/1271 examples ok, 57 rules, 0 failure(s)
-cc-guard test: 1271/1271 examples ok, 57 rules, 0 failure(s)
+cc-guard test: 1286/1286 examples ok, 57 rules, 0 failure(s)
+cc-guard test: 1286/1286 examples ok, 57 rules, 0 failure(s)
 installed b212aa1 2026-12-07T16:12:43Z -> /tmp/ccg-demo/fake-home/.local/lib/cc-guard
 $ ls /tmp/ccg-demo/fake-home/.local/lib/cc-guard /tmp/ccg-demo/fake-home/.local/bin
 /tmp/ccg-demo/fake-home/.local/bin:
@@ -528,8 +528,12 @@ positive, before you install it.
   `~/.local/state/cc-guard/errors.log`, and `cc_guard.py status` exits non-zero when there are errors.
   A rule that raises is skipped alone; the other rules still judge the call.
 - **Commands it cannot parse.** A command nested deeper than the parser goes is an "ask", not a pass.
-- **A slow machine.** The plugin gives each hook call 20 seconds; after that Claude Code lets the tool
-  call proceed. A normal call takes about a tenth of a second (82 ms median on the author's server
+- **A slow judgement.** Claude Code lets a tool call proceed when its hook times out (the plugin gives
+  it 20 seconds), so the guard keeps its own deadline: 10 seconds after it starts judging, it answers
+  "ask" ("deny" in an unattended session) and writes a line to `errors.log`. The deadline needs
+  `SIGALRM`, so there is none on Windows. It also cannot help when Python does not start, when the
+  machine is so stalled that the process is not scheduled, or when the hook timeout is set below 10
+  seconds: those still end as a pass. A normal call takes about a tenth of a second (82 ms median on the author's server
   while it was under heavy load; 22 ms of that is Python starting).
 - **Nobody to ask.** In an unattended session "ask" becomes "deny". Claude Code sets
   `CLAUDE_CODE_SESSION_ATTENDED` to 1 in the interactive CLI and to 0 under `claude -p` (observed on

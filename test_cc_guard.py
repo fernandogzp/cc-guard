@@ -1112,6 +1112,31 @@ class GuardSwitchExemptions115(unittest.TestCase):
         self.assertLess(time.process_time() - start, 3)
 
 
+class HookDeadline(unittest.TestCase):
+    """A judgement that outlasts the deadline answers "ask" (unattended: "deny"); it never ends as a silent pass."""
+
+    def run_slow(self, attended):
+        code = ("import runpy, sys, time; sys.path.insert(0, sys.argv[1]); import cc_guard as G; G.HOOK_DEADLINE = 0.2; "
+                "G.evaluate = lambda *a, **k: time.sleep(30); sys.argv = ['hook.py', 'hook']; "
+                "runpy.run_path(G.__file__.replace('cc_guard.py', 'hook.py'), run_name='__main__')")
+        with tempfile.TemporaryDirectory() as t:
+            env = dict(os.environ, CC_GUARD_STATE=f"{t}/state", CC_GUARD_CONF=f"{t}/conf", CC_GUARD_ATTENDED=attended)
+            call = json.dumps({"tool_name": "Bash", "tool_input": {"command": "ls"}, "cwd": t})
+            return subprocess.run([sys.executable, "-c", code, HERE], input=call, env=env, capture_output=True,
+                                  text=True, timeout=25)
+
+    def test_a_judgement_past_the_deadline_is_a_question(self):
+        for attended, want in (("1", "ask"), ("0", "deny")):
+            r = self.run_slow(attended)
+            self.assertEqual(r.returncode, 0, r.stderr)
+            self.assertEqual(json.loads(r.stdout)["hookSpecificOutput"]["permissionDecision"], want)
+
+    def test_the_deadline_is_inside_the_hook_timeout(self):
+        with open(os.path.join(HERE, "hooks", "hooks.json")) as f:
+            timeout = json.load(f)["hooks"]["PreToolUse"][0]["hooks"][0]["timeout"]
+        self.assertLess(G.HOOK_DEADLINE, timeout)
+
+
 class Packaging(unittest.TestCase):
     def test_the_rules_table_is_generated_from_the_rules(self):
         r = subprocess.run(PY + [os.path.join(HERE, "cc_guard.py"), "rules", "--md"], capture_output=True, text=True,
