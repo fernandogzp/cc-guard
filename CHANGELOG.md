@@ -29,6 +29,9 @@
 - A loop variable with several values in program position is one command per value, and an `IFS` set in the command is
   honoured. `for J in 'echo x' 'touch ~/.config/cc-guard/off'; do $J; done` and `IFS=,; J="touch,$HOME/.config/cc-guard/off"; $J`
   passed. `for p in ls rm; do $p -rf ~/.ssh; done` was judged as `ls` alone.
+- Every value of a long `for` list is judged. A list of 33 values or more was not expanded at all, so
+  `for d in a1 a2 ... a32 ~/.ssh; do rm -rf $d; done` passed, in 1.1.4 too. Past 4,096 expanded words in one command the
+  command is asked about.
 - A quote opened inside backticks no longer hides what follows: an apostrophe in there hid a heredoc and the `rm` after
   it. A `<<` that the guard reads as quoted text is now also judged as a heredoc, and a refusal from either reading stands.
 - A few thousand open substitutions no longer take many seconds: the quote state was copied on every line. Past 200 open

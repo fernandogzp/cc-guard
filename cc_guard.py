@@ -829,6 +829,10 @@ class _SeqValues(list):
     """The values of a `for` loop whose list was written with a brace sequence."""
 
 
+_LIST_BUDGET = 4096                     # words that long `for` lists may add to one command; past it the command is opaque
+_LIST = {"left": _LIST_BUDGET, "over": False}
+
+
 def expand_words(word: str, vars_: dict, limit: int = 32) -> list:
     """One word -> the words it stands for: braces first, then variables; a `for` variable gives one word per value."""
     out = []
@@ -842,8 +846,17 @@ def expand_words(word: str, vars_: dict, limit: int = 32) -> list:
                     _SEQ["over"] = True
                     continue
                 _SEQ["left"] -= len(variants) * len(vals) if len(variants) * len(vals) <= limit else 0
-            if isinstance(vals, list) and vals and len(variants) * len(vals) <= limit:
-                variants = [v.replace(m.group(0), val) for v in variants for val in vals]
+            if not isinstance(vals, list) or not vals or m.group(0) not in variants[0]:
+                continue
+            size = len(variants) * len(vals)
+            if size > limit and not isinstance(vals, _SeqValues) and _new():      # a long list written out: its last value counts too
+                if size > _LIST["left"]:
+                    _LIST["over"] = True
+                    continue
+                _LIST["left"] -= size
+            elif size > limit:
+                continue
+            variants = [v.replace(m.group(0), val) for v in variants for val in vals]
         out += [expand(v, vars_) for v in variants]
     return out
 
@@ -1262,6 +1275,7 @@ def parse(command: str, cwd: str, vars_=None, depth=0, bodies=None):
     if depth == 0:
         _SEQ["left"], _SEQ["chars"] = _SEQ_BUDGET
         _SEQ["over"] = False
+        _LIST["left"], _LIST["over"] = _LIST_BUDGET, False
         _CDPATH["left"] = _CDPATH_BUDGET
         _ARITH["found"] = 0
     if bodies is None:
@@ -1301,15 +1315,16 @@ def parse(command: str, cwd: str, vars_=None, depth=0, bodies=None):
                 words = words[1:]
         if words and words[0] in ("for", "select"):
             if len(words) >= 3 and words[2] == "in" and re.fullmatch(r"[A-Za-z_][A-Za-z0-9_]*", words[1]):
-                vals = [x for w in words[3:] for x in expand_words(w, vars_)]
+                vals, cut = [x for w in words[3:] for x in expand_words(w, vars_)], False
                 if len(vals) > 32 and not _LEGACY["on"]:      # too many to substitute: keep the sequences literal
                     _SEQ["off"] = True
                     try:
                         vals = [x for w in words[3:] for x in expand_words(w, vars_)]
                     finally:
                         _SEQ["off"] = False
+                    cut = True                         # what is left is written out: a plain list
                 if vals:
-                    seq = not _LEGACY["on"] and any(BRACE_OPEN in w and ".." in w for w in words[3:])
+                    seq = not cut and not _LEGACY["on"] and any(BRACE_OPEN in w and ".." in w for w in words[3:])
                     vars_[words[1]] = _SeqValues(vals) if seq else vals             # the body's "$d" then stands for every value
             words = []
         if words and words[0] == "case":
@@ -1426,6 +1441,8 @@ def parse(command: str, cwd: str, vars_=None, depth=0, bodies=None):
                 c.captured = True                 # its stdout feeds a word, not the terminal
                 c.consumers = users               # ...of these commands (those whose words hold the substitution); [] = unclear
             out.append(c)
+    if depth == 0 and _LIST["over"]:
+        out.append(Cmd(["__opaque__", "a longer `for` list than the guard expands"], [], cwd, [], []))
     if depth == 0 and _SEQ["over"]:
         out.append(Cmd(["__opaque__", "more brace sequences than the guard expands"], [], cwd, [], []))
     return out

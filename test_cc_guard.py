@@ -898,6 +898,13 @@ class Review115(unittest.TestCase):
 class Parser115Constructs(unittest.TestCase):
     """Constructs the guard read differently from bash. The older reading is judged beside the newer one."""
 
+    def test_every_value_of_a_long_for_list_is_judged(self):
+        for n in (31, 32, 33, 60, 500):
+            raw = "for d in " + " ".join("/tmp/a%d" % i for i in range(n)) + " ~/.ssh; do rm -rf $d; done"
+            self.assertIn(os.path.expanduser("~/.ssh"), [a for c in G.parse(raw, "/tmp") for a in c.args if c.name == "rm"], n)
+        raw = "for d in " + " ".join("/tmp/a%d" % i for i in range(5000)) + "; do rm -rf $d; done"
+        self.assertEqual([c.name for c in G.parse(raw, "/tmp")][-1], "__opaque__")
+
     def test_a_line_continuation_in_double_quotes_vanishes(self):
         self.assertEqual(G.parse('echo "cc-gu\\\nard"', H)[0].args, ["cc-guard"])
 
