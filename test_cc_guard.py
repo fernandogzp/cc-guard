@@ -1075,6 +1075,32 @@ class PrintSecrets115(unittest.TestCase):
             self.assertLess(time.process_time() - start, 5)
 
 
+class GuardSwitchExemptions115(unittest.TestCase):
+    """Commands written to slip through an exemption of guard-switch (and a few of other rules): each stays refused.
+    `{HOME}` in the file stands for the home directory."""
+
+    def judge(self, command, attended):
+        import rules as R
+        ctx = G.Ctx(tool="Bash", tool_input={"command": command}, cwd=H, attended=attended, fixtures=R.TEST_FIXTURES)
+        hits = G.evaluate(ctx, disabled=set(), strict=False)
+        return G.verdict(hits, attended)[0], [h.rule.id for h in hits]
+
+    def test_recorded_bypasses_stay_refused(self):
+        with open(os.path.join(HERE, "regressions-guard-bypasses.json")) as f:
+            rows = json.load(f)
+        for r in rows:
+            with self.subTest(command=r["command"]):
+                decision, ids = self.judge(r["command"].replace("{HOME}", H), r["attended"])
+                self.assertIn(decision, ("deny", "ask"))
+                self.assertIn(r["rule"], ids)
+
+    def test_a_long_word_after_alias_is_read_in_time(self):
+        raw = "cat > /tmp/x.md <<'EOF'\nalias " + "a" * 40000 + "\nEOF\ndu -sh ~/.config/cc-guard"
+        start = time.process_time()
+        self.judge(raw, True)
+        self.assertLess(time.process_time() - start, 3)
+
+
 class Packaging(unittest.TestCase):
     def test_the_rules_table_is_generated_from_the_rules(self):
         r = subprocess.run(PY + [os.path.join(HERE, "cc_guard.py"), "rules", "--md"], capture_output=True, text=True,

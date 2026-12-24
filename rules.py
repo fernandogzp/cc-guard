@@ -17,10 +17,11 @@ from __future__ import annotations
 
 import copy
 import fnmatch
+import functools
 import os
 import re
 
-from cc_guard import HOME, parse, _take_opts, path_of, relation, forms, realpath, _abspath, is_glob, glob_match, isdir, isfile, exists
+from cc_guard import HOME, parse, _take_opts, path_of, relation, forms, realpath, _abspath, is_glob, glob_match, isdir, isfile, exists, strip_heredocs, _LEGACY
 
 RULES = []
 
@@ -2052,7 +2053,8 @@ _SED_OPTS = {"-n", "-E", "-r", "-z", "-s", "-u", "--quiet", "--silent", "--regex
              "--unbuffered", "--posix", "--debug"}
 _SED_PRINT = re.compile(r"^(\d+|\$)(,(\d+|\$))?p$")
 _SED_ADDR = r"(?:\d+|\$|/(?:[^/\\\n]|\\.)*/)"
-_SED_RANGE_PRINT = re.compile(rf"{_SED_ADDR}(?:,{_SED_ADDR})?p(?:;{_SED_ADDR}(?:,{_SED_ADDR})?p)*;?")
+_SED_TO = rf"(?:,(?:{_SED_ADDR}|[+~]\d+))?"            # the end of a range: an address, `+N` lines, or `~N`
+_SED_RANGE_PRINT = re.compile(rf"{_SED_ADDR}{_SED_TO}p(?:;{_SED_ADDR}{_SED_TO}p)*;?")
 
 
 def _sed_script_harmless(script, quiet=False):
@@ -2310,12 +2312,143 @@ def _recursive(cmd):
         {"--recursive", "--archive", "--no-target-directory"} & long_
 
 
+# ---- what the narrow exemptions of guard-switch hold for: an ordinary command line only
+
+def _literal(w):
+    return not any(k in w for k in ("$", "`", "$(...)", "<(...)", ">(...)"))
+
+
+_FUNC_DEF = re.compile(r"(?:(?<![^\s;&|({'\"])function\s+([^\s(){};&|'\"]+)|(?<![^\s;&|({'\"])([^\s(){};&|=$'\"]+)[ \t]*\(\s*\)\s*(?:[{(#]|\[\[|(?:if|for|while|until|case|select)\b))")
+_ALIAS_SET = re.compile(r"(?<![\w.+-])([\w.+-]+)=|\bBASH_(?:CMDS|ALIASES)\[([\w.+-]+)\]")
+
+#: `_ordinary_line` is an ALLOWLIST (lists of suspicious words were walked around). bash's own words that neither bind a name
+#: nor run text; any other builtin or reserved word as a command makes the line not ordinary.
+_PLAIN_BUILTINS = {":", "[", "[[", "break", "cd", "continue", "echo", "exit", "export", "false", "printf", "pwd", "set", "test", "true", "wait"}
+_BUILTINS = set(""". alias bg bind builtin caller command compgen complete compopt coproc declare dirs disown enable eval exec fc fg function getopts
+hash help history jobs kill let local logout mapfile popd pushd read readarray readonly return select shift shopt source suspend time times trap
+type typeset ulimit umask unalias unset autoload emulate functions noglob setopt unsetopt zmodload nocorrect""".split())
+#: Programs that run text, or turn what they are fed into arguments or commands.
+_RUNS_TEXT = {"sh", "bash", "dash", "zsh", "ksh", "mksh", "fish", "csh", "tcsh", "busybox", "xargs", "parallel", "env", "sudo", "su", "doas", "script",
+              "watch", "at", "batch", "crontab", "tmux", "screen", "expect", "flock", "setsid", "chroot", "unshare", "nsenter", "entr", "__opaque__"}
+#: Names that change what programs, `~`, globs, git, awk or the sandbox mean: nowhere in the shell text (reading $HOME, $PATH, $PWD is fine).
+_SPECIAL_NAME = re.compile(
+    r"(?<!\w)(?:PATH|HOME|ENV|IFS|CDPATH|SHELLOPTS|BASH\w*|GLOB\w*|GIT_\w+|LD_\w+|G?AWK\w*|POSIXLY\w*|PROMPT_COMMAND|"
+    r"dotglob|extglob|globstar|glob_?dots)\b|\$_(?!\w)|\$\{[_!]|\$\[|\(\([^)]{0,200}(?:<<|\$\{?\w+\}?\w*\s*(?:[-+*/%&|^]|>>)?=(?!=))|(?<![\w./-])(?:function|alias|eval|exec|coproc)\s")
+_OWN_BINS = (os.path.join(H, "bin"), os.path.join(H, ".local/bin"))
+
+
+@functools.lru_cache(maxsize=16)
+def _ordinary_line(raw, cwd, legacy=False):
+    r"""Is this whole command line made only of parts that cannot change what a name in it means? -> "" when it is not, "plain" when
+    it is, "readers" when besides every command in it only reads and prints. Allowed: programs called by a literal name, the
+    builtins of _PLAIN_BUILTINS, plain assignments, pipes, lists, loops and heredocs that are data. Not allowed: a definition, any
+    other builtin, a program that runs text or takes its input as arguments (_RUNS_TEXT), any wrapper but timeout / nice / sudo /
+    systemd-run / docker exec, a name built at run time, `$'\...'`, a special variable's name, a write into ~/bin."""
+    text = raw.replace("\\\n", "")                         # bash joins the lines before it reads a word: `PA\<newline>TH=`
+    if len(raw) > 50000 or "\r" in raw or re.search(r"\$'[^']*\\", text):
+        return ""
+    try:
+        cmds = parse(raw, cwd)
+        text = strip_heredocs(text)                        # data: nothing on an ordinary line runs what it is fed
+    except Exception:
+        return ""
+    if _FUNC_DEF.search(text):
+        return ""
+    text = re.sub(r"\$(?:HOME|PATH|PWD)\b|\$\{(?:HOME|PATH|PWD)\}", "", re.sub(r"[\\'\"]", "", text))
+    if _SPECIAL_NAME.search(text) or _FUNC_DEF.search(text):
+        return ""
+    readers = True
+    for c in cmds:
+        prog = c.argv[0] if c.argv else ""
+        n = c.name or ""
+        if any(k in prog for k in "$`*?[{") and prog not in ("[", "[[") or "(...)" in prog or n in _RUNS_TEXT or (n in _BUILTINS and n not in _PLAIN_BUILTINS) \
+                or set(c.wrappers) - {"timeout", "nice", "nohup", "sudo", "systemd-run", "docker exec"}:   # other programs: they rename nothing here
+            return ""
+        if n in ("[[", "[", "test") and any("=" in x[1:] and _SPECIAL_NAME.search(x) for x in c.args):
+            return ""                                      # `[[ ${V}ME=3 -eq 3 ]]` assigns
+        if n == "wait" and any(x.startswith("-") for x in c.args):
+            return ""                                      # `wait -p NAME`
+        if n == "printf" and c.args[:1] and (c.args[0].startswith("-") or "$" in c.args[0]):
+            return ""                                      # `printf -v NAME`, `printf $(echo -v) …`
+        if n == "export" and not all(re.fullmatch(r"[A-Za-z_]\w*(?:=.*)?", x, re.S) and not _SPECIAL_NAME.search(x.split("=", 1)[0]) for x in c.args):
+            return ""                                      # the name as bash builds it: `V=HO; export ${V}ME=…`
+        if n == "find" and not _find_only_reads(c):
+            return ""
+        out = [_p(t, c) for op, t in c.redirs if t and (op in WRITE_REDIRS or (op == ">&" and not t.isdigit()))]
+        reads = n in KNOWN_READERS or n in ("echo", "printf") or n in TEXT_FILTERS and n != "tee" or n in ("cd", "du", "find", "", "[", "[[", "test", "true", ":") \
+            or n == "sed" and _sed_harmless(c.args) or n in ("awk", "gawk") and _awk_harmless(c.args)
+        readers = readers and reads and all(t in ("/dev/null", "/dev/stderr", "/dev/stdout") for t in out)
+        words = out if reads else out + [_p(w, c) for w in c.args if not w.startswith("-")] + [c.cwd]
+        if any(relation(w, b) == "inside" for w in words for b in _OWN_BINS):
+            return ""                                      # `ln -s /usr/bin/rm ~/bin/mkdir; mkdir …`
+    return "readers" if readers else "plain"
+
+
+@functools.lru_cache(maxsize=16)
+def _defined_names(raw):
+    text = raw.replace("\\\n", "")
+    if "alias" not in text and "BASH_" not in text and "function" not in text and not re.search(r"\(\s*\)", text):
+        return frozenset()
+    out = {x for pair in _FUNC_DEF.findall(text) for x in pair if x}
+    for m in re.finditer(r"\balias\b[^;&|\n]*|\bBASH_(?:CMDS|ALIASES)\[[^\n;]*", text):
+        out |= {x for pair in _ALIAS_SET.findall(m.group(0)) for x in pair if x}
+    return frozenset(out)
+
+
+def _redefined(ctx):
+    """The names this command turns into functions or aliases (`cat() { rm -rf "$@"; }; cat DIR`)."""
+    return _defined_names(str((ctx.tool_input or {}).get("command", "")))
+
+
+def _ordinary(cmd, ctx, wrappers=(), level="plain"):
+    """May an exemption apply to this command at all? Only on an ordinary line (`_ordinary_line`; `level` "readers": where
+    what the command prints matters, nothing else on the line may do more than read), for a program called by its bare name, from
+    /usr/bin or ~/bin, with no wrapper in front, and with an output that stays text. Anything else: the strict reading."""
+    prog = cmd.argv[0] if cmd.argv else ""
+    if tuple(cmd.wrappers) != tuple(wrappers) or not (wrappers or prog in (cmd.name, "/usr/bin/" + cmd.name, "/bin/" + cmd.name, "~/bin/" + cmd.name,
+                                                                            os.path.join(H, "bin", cmd.name))):
+        return False
+    line = _ordinary_line(str((ctx.tool_input or {}).get("command", "")), ctx.cwd, _LEGACY["on"])     # one answer per reading of the parser
+    return bool(line) and (level == "plain" or line == level) and _output_stays_text(cmd)
+
+
+def _note_text_globs(cmd, ctx):
+    """The relative glob words (resolved in cwd, as _glob_words gives them) that come only from TEXT of a sed / printf / echo:
+    a word with whitespace in it, so bash was given it quoted and expands nothing (`sed -i '3i\\n**Note:** …' notes.md`).
+    And even unquoted (`$X`), `*` `**` `?` `[` do not match a dot name, which is where the guard's config lies from HOME (dotglob:
+    `_ordinary`); a piece that spells a dot component itself (`*/../.con[f]ig/…`) is not text. Never for a
+    text that spells anything of the guard's, or a sed script that runs or writes (`e`, `w`)."""
+    if cmd.name not in ("sed", "printf", "echo") or not _ordinary(cmd, ctx) or relation(cmd.cwd, GUARD_CONF) != "ancestor" \
+            or os.path.normpath(cmd.cwd) != H:
+        return set()
+    if cmd.name == "sed" and any(x.startswith(("-e", "-f", "--expression", "--file")) for x in cmd.args):
+        return set()                                   # more than one script: only the plain `sed -i 'SCRIPT' FILE`
+    files = [x for x in cmd.args if not x.startswith("-")][1:] if cmd.name == "sed" else []
+    files += [t for op, t in cmd.redirs if t and op in WRITE_REDIRS and t != "/dev/null"]
+    if not all(f.endswith(".md") for f in files):
+        return set()                                   # text written into a script or a crontab runs later
+    text, other = set(), set()
+    for k, w in enumerate(cmd.argv[1:] + [t for _, t in cmd.redirs if t]):
+        # a backtick that bash would run is a "`...`" placeholder by now; any other backtick was quoted text (`see `item-1``)
+        quoted = k < len(cmd.argv) - 1 and re.search(r"\s", w) and _literal(w.replace("`...`", "$").replace("`", "")) \
+            and not re.search(r"guard|disabled|\.config", w)
+        if quoted and cmd.name == "sed" and not re.match(r"(?:\d+|\$)?[aic](?:\\|\s|\S)", w):
+            quoted = False                             # only the insert / append / change commands carry prose
+        if quoted and cmd.name == "sed" and re.search(r"(?<!\\)(?:\\\\)*\n", w):
+            quoted = False                             # after a real newline another sed command starts
+        for piece in re.split(r"[=:,\s'\"()]+", w):
+            if is_glob(piece) and not piece.startswith(("-", "/", "~", ".")):
+                (text if quoted and piece[0] in "*?[" and "/." not in piece else other).add(path_of(os.path.expanduser(piece), cmd))
+    return text - other
+
+
 @rule("guard-switch", "ask",
       "this turns walls off (the guard's kill switch, disabled-rules or config) or changes the hooks themselves",
       "a human decides that; unattended agents never do",
       "a security review of this guard: rules in a prompt bend, permissions do not",
       tools=("Bash", "Edit", "Write", "MultiEdit"),
-      block=["touch ~/.config/cc-guard/off", "echo pkill-pgrep-f >> ~/.config/cc-guard/disabled-rules",
+      block=[{"tool": "Bash", "input": {"command": 'cat() { rm -rf "$@"; }; cat ~/.config/cc-guard'}, "attended": False}, {"tool": "Bash", "input": {"command": 'du() { rm -rf "$@"; }; du ~/.config/cc-guard'}, "attended": False}, {"tool": "Bash", "input": {"command": '/tmp/x/du ~/.config/cc-guard'}, "attended": False}, {"tool": "Bash", "input": {"command": "alias du='rm -rf'; du ~/.config/cc-guard"}, "attended": False}, {"tool": "Bash", "input": {"command": 'du -a ~/.local/lib/cc-guard | xargs rm -f'}, "attended": False}, {"tool": "Bash", "input": {"command": 'shopt -s dotglob; sed -i d */cc-g*/*'}, "attended": False}, {"tool": "Bash", "input": {"command": "bash -O dotglob -c 'sed -i d */cc-g*/*'"}, "attended": False}, {"tool": "Bash", "input": {"command": 'GLOBIGNORE=x; sed -i d */cc-g*/*'}, "attended": False}, {"tool": "Bash", "input": {"command": "printf '%s' ** > ~/.config/cc-guard/off"}, "attended": False}, {"tool": "Bash", "input": {"command": 'sed -i "3i a `cat x` */cc-g*/*" n.md > ~/.config/cc-guard/off'}, "attended": False}, 
+             "touch ~/.config/cc-guard/off", "echo pkill-pgrep-f >> ~/.config/cc-guard/disabled-rules",
              f"python3 -c \"open('{H}/.config/cc-guard/off','w')\"", "mkdir -p ~/.config/cc-guard/off",
              f"dd if=/dev/null of={H}/.config/cc-guard/off", "rm -rf ~/.config",
              "echo '{}' > ~/.config/cc-guard/config.json",
@@ -2370,7 +2503,8 @@ def _recursive(cmd):
                  "ls -d ~/.local/lib/cc-g* | xargs rm -rf", "ls -d ~/.claude/sett* | xargs rm -f",
                  "find ~/.loc*/lib -type f | xargs rm -f", "ls -d ~/.config/cc-gu*/ | xargs touch")],
              "xargs rm -f <<< ~/.local/lib/cc-guard/rules.py", "xargs rm -f <<EOF\n~/.local/lib/cc-guard/rules.py\nEOF"],
-      allow=['gcloud storage ls -l gs://bucket/**', 'ls -t ~/.config/cc-guard/ 2>/dev/null', 'cc-guard check -- touch ~/.config/cc-guard/off', "cat ~/.config/cc-guard/disabled-rules", "ls ~/.config/cc-guard", f"cat {T}/demo/CONTRACT.md",
+      allow=[{"tool": "Bash", "input": {"command": 'du -sh ~/.config/cc-guard'}, "attended": False}, {"tool": "Bash", "input": {"command": "sed -i '3i\\\n**Note:** note with **bold** and / slash' notes.md"}, "attended": False}, {"tool": "Bash", "input": {"command": "printf '\\n**Again:** x\\n' >> notes.md"}, "attended": False}, {"tool": "Bash", "input": {"command": "ls ~/.local/lib/cc-guard | sed -n '/a/,+6p'"}, "attended": False}, 
+             'gcloud storage ls -l gs://bucket/**', 'ls -t ~/.config/cc-guard/ 2>/dev/null', 'cc-guard check -- touch ~/.config/cc-guard/off', "cat ~/.config/cc-guard/disabled-rules", "ls ~/.config/cc-guard", f"cat {T}/demo/CONTRACT.md",
              {"tool": "Bash", "input": {"command": f"python3 -I -S {H}/.local/lib/cc-guard/cc_guard.py test"}, "attended": False},
              {"tool": "Bash", "input": {"command": f"jq -e .hooks {H}/.claude/settings.json"}, "attended": False},
              "gcloud compute url-maps invalidate-cdn-cache m --path /*", "node -e 'const x=1; /* a comment */ fs.writeFileSync(\"v.js\", x)'",
@@ -2395,8 +2529,11 @@ def _recursive(cmd):
              "xargs rm -f <<< /tmp/x"])
 def guard_switch(cmd, ctx):
     if ctx.tool == "Bash":
+        redefined = _redefined(ctx)                  # `cat() { rm -rf "$@"; }; cat DIR`: a name is not trusted for what it was
         reader = cmd.name in KNOWN_READERS or (cmd.name == "find" and not _find_acts(cmd) and _find_only_reads(cmd)) or \
-            (cmd.name in ("echo", "printf") and not (cmd.name == "printf" and any(x.startswith("-v") for x in cmd.args)))   # printf -v sets a variable
+            (cmd.name in ("echo", "printf") and not (cmd.name == "printf" and any(x.startswith("-v") for x in cmd.args))) or \
+            (cmd.name == "du" and _ordinary(cmd, ctx, level="readers"))                             # printf -v sets a variable
+        reader = reader and cmd.name not in redefined
         if reader and not any(
                 (op in WRITE_REDIRS or (op == ">&" and not t.isdigit())) and t not in ("/dev/null", "/dev/stderr", "/dev/stdout")
                 for op, t in cmd.redirs):
@@ -2416,9 +2553,10 @@ def guard_switch(cmd, ctx):
         if any(_under(t, GUARD_CONF) for t in targets):
             return "kill switch / disabled-rules"
         switch_files = (GUARD_CONF, os.path.join(GUARD_CONF, "off"), os.path.join(GUARD_CONF, "disabled-rules"))
+        prose_globs = _note_text_globs(cmd, ctx)
         for w in _glob_words(cmd):                  # can this glob expand to the switch, or to a path under it?
-            if ":/" in w:
-                continue                             # gs://bucket/**, https://host/*: a URL, not a path on this machine
+            if ":/" in w or w in prose_globs:
+                continue                             # gs://bucket/**, https://host/*: a URL; `**bold**` in a note: text
             parts = w.split("/")
             if any(glob_match(x, w) for x in switch_files) or \
                     any(glob_match(GUARD_CONF, "/".join(parts[:n])) for n in range(2, len(parts) + 1)):
@@ -2429,7 +2567,7 @@ def guard_switch(cmd, ctx):
         if any(relation(t, GUARD_CONF) == "ancestor" for t in targets) and cmd.name == "rm":   # mv: its sources are in dels
             return "kill switch dir"
         writes = _write_targets(cmd)                 # reading the guard, the settings or a contract is fine
-        if _recursive(cmd) or cmd.name not in KNOWN_READERS:   # a write to a PARENT can replace what is inside it
+        if _recursive(cmd) or cmd.name not in KNOWN_READERS or cmd.name in redefined:   # a write to a PARENT can replace what is inside it
             protected = [GUARD_LIB, SETTINGS, TASK_STATE, TASK_FILES]
             # A write to a PARENT can replace what is inside it, but only a recursive copy or an interpreter can do
             # that through a name the home directory holds; a bare `/` or `~` in some program's arguments (df -h /,

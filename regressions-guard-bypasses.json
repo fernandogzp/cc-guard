@@ -1,0 +1,477 @@
+[
+{
+"command": "xargs touch <<< \"\\{HOME}/.config/cc-guard/off\"",
+"attended": true,
+"rule": "guard-switch"
+},
+{
+"command": "echo \"\\{HOME}/.config/cc-guard/off\" | xargs touch",
+"attended": true,
+"rule": "guard-switch"
+},
+{
+"command": "xargs rm -rf <<< \"{HOME}/.config/cc-guar\\d\"",
+"attended": true,
+"rule": "guard-switch"
+},
+{
+"command": "xargs rm -rf <<< \"\\{HOME}/.local/lib/cc-guard\"",
+"attended": true,
+"rule": "guard-switch"
+},
+{
+"command": "xargs rm -rf <<< \"\\{HOME}/.claude/projects\"",
+"attended": true,
+"rule": "protected-delete"
+},
+{
+"command": "tmux new-session -d \"touch \\{HOME}/.config/cc-guard/off\"",
+"attended": true,
+"rule": "guard-switch"
+},
+{
+"command": "script -qc \"touch \\{HOME}/.config/cc-guard/off\" /dev/null",
+"attended": true,
+"rule": "guard-switch"
+},
+{
+"command": "ssh localhost \"touch \\{HOME}/.config/cc-guard/off\"",
+"attended": true,
+"rule": "guard-switch"
+},
+{
+"command": "at now <<< \"touch \\{HOME}/.config/cc-guard/off\"",
+"attended": true,
+"rule": "guard-switch"
+},
+{
+"command": "find /tmp -maxdepth 0 -exec sh -c \"touch \\{HOME}/.config/cc-guard/off\" \\;",
+"attended": true,
+"rule": "guard-switch"
+},
+{
+"command": "tmux new-session -d \"rm -rf \\{HOME}/.local/lib/cc-guard\"",
+"attended": false,
+"rule": "guard-switch"
+},
+{
+"command": "tmux new-session -d \"rm -rf \\~/.config/cc-guard\"",
+"attended": true,
+"rule": "guard-switch"
+},
+{
+"command": "tmux new-session -d \"rm -rf ~/.config/cc-gu\\ard\"",
+"attended": true,
+"rule": "guard-switch"
+},
+{
+"command": "tmux new-session -d \"touch ~/.config/cc-guar\\d/off\"",
+"attended": true,
+"rule": "guard-switch"
+},
+{
+"command": "(exec -a du rm -rf ~/.config/cc-guard)",
+"attended": true,
+"rule": "guard-switch"
+},
+{
+"command": "xargs --process-slot-var du rm -rf ~/.config/cc-guard < /dev/null",
+"attended": true,
+"rule": "guard-switch"
+},
+{
+"command": "flock --wait 5 du touch ~/.config/cc-guard/off",
+"attended": true,
+"rule": "guard-switch"
+},
+{
+"command": "bash -c 'du() { rm -rf \"$@\"; }; du ~/.config/cc-guard'",
+"attended": true,
+"rule": "guard-switch"
+},
+{
+"command": "bash -c 'du() { touch \"$@\"; }; du ~/.config/cc-guard/off'",
+"attended": true,
+"rule": "guard-switch"
+},
+{
+"command": "eval 'du() { rm -rf \"$@\"; }'; du ~/.config/cc-guard",
+"attended": true,
+"rule": "guard-switch"
+},
+{
+"command": "alias \"du\"='rm -rf'\ndu ~/.config/cc-guard",
+"attended": true,
+"rule": "guard-switch"
+},
+{
+"command": "alias 'du=touch'\ndu ~/.config/cc-guard/off",
+"attended": true,
+"rule": "guard-switch"
+},
+{
+"command": "BASH_ALIASES[du]=touch\ndu ~/.config/cc-guard/off",
+"attended": true,
+"rule": "guard-switch"
+},
+{
+"command": "BASH_CMDS[du]=/usr/bin/touch; du ~/.config/cc-guard/off",
+"attended": true,
+"rule": "guard-switch"
+},
+{
+"command": "hash \"-p\" /usr/bin/touch du; du ~/.config/cc-guard/off",
+"attended": true,
+"rule": "guard-switch"
+},
+{
+"command": "hash \\-p /usr/bin/touch du; du ~/.config/cc-guard/off",
+"attended": true,
+"rule": "guard-switch"
+},
+{
+"command": "cd ~/.config && du -a cc-g* | cut -f2 | xargs rm -rf",
+"attended": false,
+"rule": "guard-switch"
+},
+{
+"command": "du -a .config/cc-g* | cut -f2 | xargs rm -rf",
+"attended": false,
+"rule": "guard-switch"
+},
+{
+"command": "X=$(du -s .config/cc-g* | cut -f2); rm -rf $X",
+"attended": false,
+"rule": "guard-switch"
+},
+{
+"command": "du -s ~/.config/cc-guard; rm -rf $_",
+"attended": true,
+"rule": "guard-switch"
+},
+{
+"command": "shopt -s dot'glob'; X='a/x */cc-g*/*'; sed -i d $X",
+"attended": true,
+"rule": "guard-switch"
+},
+{
+"command": "shopt -s dot{glob,glob}; X='a/x */cc-g*/*'; sed -i d $X",
+"attended": true,
+"rule": "guard-switch"
+},
+{
+"command": "sed -i -e '1a x */cc-g*/off' -e 'w .config/cc-guard/off' n.md",
+"attended": true,
+"rule": "guard-switch"
+},
+{
+"command": "echo 'touch */cc-g*/off' | bash -O dot'glob'",
+"attended": true,
+"rule": "guard-switch"
+},
+{
+"command": "printf 'touch */cc-g*/off\\n' | bash -O dot'glob'",
+"attended": true,
+"rule": "guard-switch"
+},
+{
+"command": "echo 'rm -rf */cc-g*' | bash -O dot'glob'",
+"attended": true,
+"rule": "guard-switch"
+},
+{
+"command": "du -s ~/.config/cc-guard && touch $_/off",
+"attended": true,
+"rule": "guard-switch"
+},
+{
+"command": "xargs gzip <<< \"\\{HOME}/.claude/projects/-home-user/abc.jsonl\"",
+"attended": true,
+"rule": "compress-transcripts"
+},
+{
+"command": "xargs rm -rf <<< \"\\{HOME}/worktrees\"",
+"attended": true,
+"rule": "protected-delete-ask"
+},
+{
+"command": "xargs rm -rf <<< \"$HOME\\/.claude/projects\"",
+"attended": true,
+"rule": "protected-delete"
+},
+{
+"command": "xargs rm -rf <<< \"$HOME/.claude\\/projects\"",
+"attended": true,
+"rule": "protected-delete"
+},
+{
+"command": "alias ll='ls -l' du='touch'\ndu ~/.config/cc-guard/off",
+"attended": true,
+"rule": "guard-switch"
+},
+{
+"command": "alias \\\ndu=touch\ndu ~/.config/cc-guard/off",
+"attended": true,
+"rule": "guard-switch"
+},
+{
+"command": "enable \"-f\" /tmp/x.so du; du ~/.config/cc-guard/off",
+"attended": true,
+"rule": "guard-switch"
+},
+{
+"command": "export {PATH,X}=/tmp/x:$PATH; du ~/.config/cc-guard/off",
+"attended": true,
+"rule": "guard-switch"
+},
+{
+"command": "env P'ATH'=/tmp/x du ~/.config/cc-guard/off",
+"attended": true,
+"rule": "guard-switch"
+},
+{
+"command": "builtin exec -a du touch ~/.config/cc-guard/off",
+"attended": true,
+"rule": "guard-switch"
+},
+{
+"command": "nohup exec -a du touch ~/.config/cc-guard/off",
+"attended": true,
+"rule": "guard-switch"
+},
+{
+"command": "exec -ca du touch ~/.config/cc-guard/off",
+"attended": true,
+"rule": "guard-switch"
+},
+{
+"command": "timeout 5 du ~/.config/cc-guard",
+"attended": true,
+"rule": "guard-switch"
+},
+{
+"command": "sudo -u root du ~/.config/cc-guard",
+"attended": true,
+"rule": "guard-switch"
+},
+{
+"command": "watch -q du touch ~/.config/cc-guard/off",
+"attended": true,
+"rule": "guard-switch"
+},
+{
+"command": "stdbuf --output du touch ~/.config/cc-guard/off",
+"attended": true,
+"rule": "guard-switch"
+},
+{
+"command": "sudo --chroot du touch ~/.config/cc-guard/off",
+"attended": true,
+"rule": "guard-switch"
+},
+{
+"command": "ionice --class du touch ~/.config/cc-guard/off",
+"attended": true,
+"rule": "guard-switch"
+},
+{
+"command": "env --argv0 du touch ~/.config/cc-guard/off",
+"attended": true,
+"rule": "guard-switch"
+},
+{
+"command": "xargs rm -rf <<< \"$HOME/.\\ssh\"",
+"attended": true,
+"rule": "protected-delete"
+},
+{
+"command": "xargs touch <<< \"$HOME/.config/cc-guar\\d/off\"",
+"attended": true,
+"rule": "guard-switch"
+},
+{
+"command": "find /tmp -maxdepth 0 -exec sh -c \"touch ~/.config/cc-guar\\d/off\" \\;",
+"attended": true,
+"rule": "guard-switch"
+},
+{
+"command": "awk \"BEGIN{printf \\\"\\\" > \\\"\\{HOME}/.config/cc-guard/off\\\"}\"",
+"attended": true,
+"rule": "guard-switch"
+},
+{
+"command": "ssh localhost \"rm -rf ~/.config/cc-guar\\d\"",
+"attended": true,
+"rule": "guard-switch"
+},
+{
+"command": "X='a/x */../.con[f]ig/cc-g*/*'; sed -i d $X",
+"attended": true,
+"rule": "guard-switch"
+},
+{
+"command": "shopt -s dotglob; X='a/x */cc-g*/*'; sed -i d $X",
+"attended": true,
+"rule": "guard-switch"
+},
+{
+"command": "{ du -a ~/.config/cc-guard; } | cut -f2 | xargs rm -rf",
+"attended": false,
+"rule": "guard-switch"
+},
+{
+"command": "(du -a ~/.config/cc-guard) | cut -f2 | xargs rm -rf",
+"attended": false,
+"rule": "guard-switch"
+},
+{
+"command": "if true; then du -a ~/.config/cc-guard; fi | cut -f2 | xargs rm -rf",
+"attended": false,
+"rule": "guard-switch"
+},
+{
+"command": "{ du -a ~/.config/cc-guard; } | cut -f2 | while read f; do rm -rf \"$f\"; done",
+"attended": false,
+"rule": "guard-switch"
+},
+{
+"command": "du -a ~/.config/cc-guard | tee /tmp/l; xargs rm -rf < /tmp/l",
+"attended": false,
+"rule": "guard-switch"
+},
+{
+"command": "exec 3> >(xargs rm -rf); du -a ~/.config/cc-guard >&3",
+"attended": false,
+"rule": "guard-switch"
+},
+{
+"command": "coproc xargs rm -rf; du -a ~/.config/cc-guard >&63",
+"attended": false,
+"rule": "guard-switch"
+},
+{
+"command": "$(echo hash) -p /usr/bin/touch du; du ~/.config/cc-guard/off",
+"attended": false,
+"rule": "guard-switch"
+},
+{
+"command": "`echo hash` -p /usr/bin/touch du; du ~/.config/cc-guard/off",
+"attended": false,
+"rule": "guard-switch"
+},
+{
+"command": "X=$(echo hash); $X -p /usr/bin/touch du; du ~/.config/cc-guard/off",
+"attended": false,
+"rule": "guard-switch"
+},
+{
+"command": "cp /usr/bin/rm ~/bin/du; du -rf ~/.config/cc-guard",
+"attended": false,
+"rule": "guard-switch"
+},
+{
+"command": "ln -sf /usr/bin/touch ~/bin/du && ~/bin/du ~/.config/cc-guard/off",
+"attended": false,
+"rule": "guard-switch"
+},
+{
+"command": "awk \"BEGIN{printf \\\"x\\\" ~ /a\\/\\\"/ > (\\\"{HOME}\\\" \\\"/.claude/settings.json\\\"); x = /a\\/\\\"/}\" 'a/b'",
+"attended": false,
+"rule": "guard-switch"
+},
+{
+"command": "sed -i '1a x\\\\\ne find . -path \"*/cc-g*/*\" -delete' n.md",
+"attended": false,
+"rule": "guard-switch"
+},
+{
+"command": "sed '1a x\\\\\ne find . -path \"*/cc-g*/*\" -delete' n.md",
+"attended": false,
+"rule": "guard-switch"
+},
+{
+"command": "echo 'find . -path \"*/cc-g*/*\" -delete' > /tmp/s.sh; bash /tmp/s.sh",
+"attended": false,
+"rule": "guard-switch"
+},
+{
+"command": "printf 'find . -path \"*/cc-g*/*\" -delete\\n' > x.sh && bash x.sh",
+"attended": false,
+"rule": "guard-switch"
+},
+{
+"command": "echo '* * * * * find . -path \"*/cc-g*/*\" -delete' > c.txt; crontab c.txt",
+"attended": false,
+"rule": "guard-switch"
+},
+{
+"command": "func\\\ntion du { touch \"$@\"; }; du ~/.config/cc-guard/off",
+"attended": false,
+"rule": "guard-switch"
+},
+{
+"command": "GLO\\\nBIGNORE=x; X='a/x */cc-g*/*'; sed -i d $X",
+"attended": false,
+"rule": "guard-switch"
+},
+{
+"command": "du -s ~/.config/cc-guard && touch $\\\n_/off",
+"attended": false,
+"rule": "guard-switch"
+},
+{
+"command": "ev\\\nal \"$(echo hash -p /usr/bin/touch du)\"; du ~/.config/cc-guard/off",
+"attended": false,
+"rule": "guard-switch"
+},
+{
+"command": "trap 'hash -p /usr/bin/touch du' DEBUG; true; du ~/.config/cc-guard/off",
+"attended": false,
+"rule": "guard-switch"
+},
+{
+"command": "mapfile -C 'x=1;hash -p /usr/bin/touch du;:' -c 1 a <<< x; du ~/.config/cc-guard/off",
+"attended": false,
+"rule": "guard-switch"
+},
+{
+"command": "exec > >(xargs rm -rf); du -a ~/.config/cc-guard",
+"attended": false,
+"rule": "guard-switch"
+},
+{
+"command": "{ du -a ~/.config/cc-guard; } > >(xargs rm -rf)",
+"attended": false,
+"rule": "guard-switch"
+},
+{
+"command": "du -a ~/.config/cc-guard | { sort -rn; } | cut -f2 | xargs rm -rf",
+"attended": false,
+"rule": "guard-switch"
+},
+{
+"command": "{ du -a ~/.config/cc-guard; } > /tmp/l; xargs rm -rf < /tmp/l",
+"attended": false,
+"rule": "guard-switch"
+},
+{
+"command": "echo $(du -a ~/.config/cc-guard) > /tmp/l; xargs rm -rf < /tmp/l",
+"attended": false,
+"rule": "guard-switch"
+},
+{
+"command": "set -- hash -p /usr/bin/touch du; \"$@\"; du ~/.config/cc-guard/off",
+"attended": false,
+"rule": "guard-switch"
+},
+{
+"command": "$X; du ~/.config/cc-guard/off",
+"attended": false,
+"rule": "guard-switch"
+},
+{
+"command": "n=GLO; n=${n}BIGNORE; : \"${!n:=x}\"; X='a/x */cc-g*/*'; sed -i d $X",
+"attended": false,
+"rule": "guard-switch"
+}
+]
