@@ -28,6 +28,7 @@ import fnmatch
 import json
 import os
 import re
+import shlex
 import sys
 import time
 
@@ -288,13 +289,30 @@ def _take_body(bodies, target):
     return None
 
 
+#: Two readings. Some constructs (arithmetic, brace sequences, coproc / time / exec, popd,
+#: word splitting, CDPATH, env options, realpath | xargs) ask _new() first. With "on" set, they are read the older way. "used"
+#: counts how often a new behaviour was taken; when it is not 0, evaluate() judges the old reading too and a refusal from any
+#: reading stands, so no new reading can hide what the old one refused.
+_LEGACY = {"on": False, "used": 0}
+
+
+def _new() -> bool:
+    """Is the new reading of the construct at hand wanted here? Counts it when it is."""
+    if _LEGACY["on"]:
+        return False
+    _LEGACY["used"] += 1
+    return True
+
+
 _CASE_WORD = re.compile(r"(?:case|esac|in)(?![A-Za-z0-9_./-])")
 
 
-def _match_paren(s: str, i: int) -> int:
+def _match_paren(s: str, i: int, case=True, seen=None) -> int:
     """s[i] == '(' -> index of its matching ')' (quote-aware), or len(s). Knows `$'...'` (where \\' is an escaped quote),
-    backticks, and that the `)` of a case pattern (`case x in a) ...;; esac`) closes nothing."""
+    backticks, and that the `)` of a case pattern (`case x in a) ...;; esac`) closes nothing. case=False: arithmetic, where `case`
+    and `in` are variable names. `seen` collects {open: close} for every paren passed, so nested ones need no second scan."""
     depth, j, n = 0, i, len(s)
+    opened = []
     cases, pattern = 0, False
     while j < n:
         c = s[j]
@@ -318,14 +336,15 @@ def _match_paren(s: str, i: int) -> int:
             j += 1
             continue
         if c == "`":                                    # a backtick substitution: skip to its end (\` is escaped inside)
-            j += 1
-            while j < n and s[j] != "`":
-                j += 2 if s[j] == "\\" else 1
-            j += 1
+            j = _backtick_end(s, j + 1) + 1
             continue
         if c == "(":
             depth += 1
+            if seen is not None:
+                opened.append(j)
         elif c == ")":
+            if seen is not None and opened:
+                seen[opened.pop()] = j
             if cases and pattern:
                 pattern = False                         # the `)` that ends a case pattern
             else:
@@ -335,7 +354,7 @@ def _match_paren(s: str, i: int) -> int:
         elif c == ";" and s.startswith(";;", j) and cases:
             pattern = True
             j += 1
-        elif c in "cei" and not (s[j - 1].isalnum() or s[j - 1] in "_-./"):
+        elif case and c in "cei" and not (s[j - 1].isalnum() or s[j - 1] in "_-./"):
             m = _CASE_WORD.match(s, j)
             if m:
                 w = m.group(0)
@@ -349,6 +368,9 @@ def _match_paren(s: str, i: int) -> int:
                 j = m.end()
                 continue
         j += 1
+    if seen is not None:
+        for k in opened:
+            seen[k] = n
     return n
 
 
@@ -381,11 +403,52 @@ def _backtick_text(t):
     return re.sub(r"\\([`\\$])", r"\1", t)
 
 
+_ARITH_DEPTH = 8
+_ARITH_MAX = 32                        # substitutions out of arithmetic in one command: each is judged, and the rules are quadratic
+_ARITH = {"found": 0}                  # ...in them (12,000 `$((a);b)` took minutes of CPU); reset by parse at depth 0
+
+
+def _arith(s: str, i: int, parens: dict, depth: int = 0):
+    """s[i:] starts with `$((`. -> (index of its closing paren, placeholder, substitutions that run). Arithmetic keeps its command
+    substitutions (`$(( $(rm x) 0 ))` runs the rm). It is arithmetic only when the second `(` closes right before the first one
+    does: `$((cmd); cmd)` is a command substitution that holds a subshell. `parens`: the matches already scanned in `s`."""
+    for p in (i + 1, i + 2):
+        if p not in parens:
+            _match_paren(s, p, case=False, seen=parens)
+    k = parens[i + 1]
+    if not (k - 1 > i + 2 and s[k - 1] == ")" and parens[i + 2] == k - 1):
+        k = _match_paren(s, i + 1)
+        return k, "$(...)", [s[i + 2:k]]
+    if depth >= _ARITH_DEPTH:
+        raise ValueError("arithmetic nested deeper than the guard reads")
+    found, j, end = [], i + 3, k - 1
+    while j < end:                              # quotes hide nothing here: arithmetic expands like a double-quoted word
+        c = s[j]
+        if c == "\\":
+            j += 2
+        elif c == "`":
+            m = _backtick_end(s, j + 1)
+            found.append(_backtick_text(s[j + 1:m]))
+            j = m + 1
+        elif s.startswith("$((", j):
+            m, _mark, more = _arith(s, j, parens, depth + 1)
+            found.extend(more)
+            j = m + 1
+        elif s.startswith("$(", j):
+            m = _match_paren(s, j + 1)
+            found.append(s[j + 2:m])
+            j = m + 1
+        else:
+            j += 1
+    return k, "$((...))", found
+
+
 def tokenize(s: str):
     """-> (tokens, subs). tokens: ('w', text) | ('op', op) | ('redir', op). subs: inner command strings of
     $(..), `..`, <(..), >(..) — they run too, so the caller parses them as well."""
     toks, subs, cur = [], [], None
     i, n = 0, len(s)
+    parens = {}
 
     def flush():
         nonlocal cur
@@ -414,8 +477,16 @@ def tokenize(s: str):
             j, buf = i + 1, []
             while j < n and s[j] != '"':
                 if s[j] == "\\" and j + 1 < n:
-                    buf.append(s[j + 1])
+                    if s[j + 1] != "\n":              # a line continuation: both characters vanish
+                        buf.append(s[j + 1])
                     j += 2
+                    continue
+                if s.startswith("$((", j) and _new():
+                    k, mark, found = _arith(s, j, parens)
+                    _ARITH["found"] += len(found)
+                    subs.extend(found)
+                    buf.append(mark)
+                    j = k + 1
                     continue
                 if s.startswith("$(", j) and not s.startswith("$((", j):
                     k = _match_paren(s, j + 1)
@@ -460,8 +531,13 @@ def tokenize(s: str):
             i += 1
             continue
         if c == "$" and s.startswith("$((", i):
-            k = _match_paren(s, i + 1)
-            cur = _extend(cur, list("$((...))"))
+            if _new():
+                k, mark, found = _arith(s, i, parens)
+                _ARITH["found"] += len(found)
+            else:
+                k, mark, found = _match_paren(s, i + 1), "$((...))", []
+            subs.extend(found)
+            cur = _extend(cur, list(mark))
             i = k + 1
             continue
         if c == "$" and s.startswith("$(", i):
@@ -498,11 +574,12 @@ def tokenize(s: str):
         hit = False
         for op in REDIR_OPS:
             if s.startswith(op, i):
+                fd = None
                 if cur is not None and "".join(cur).isdigit():
-                    cur = None                      # `2>` : the fd number belongs to the redirection
+                    fd, cur = "".join(cur), None    # `2>` : the fd number belongs to the redirection
                 else:
                     flush()
-                toks.append(("redir", op))
+                toks.append(("redir", RedirOp(op, fd)))
                 i += len(op)
                 hit = True
                 break
@@ -528,6 +605,16 @@ def tokenize(s: str):
     return toks, subs
 
 
+class RedirOp(str):
+    """A redirection operator that remembers the descriptor written before it (`2>`): it still compares as the plain ">"."""
+    fd = None
+
+    def __new__(cls, op, fd=None):
+        o = super().__new__(cls, op)
+        o.fd = fd
+        return o
+
+
 BRACE_OPEN, BRACE_CLOSE = "\ue000", "\ue001"     # stand-ins for UNQUOTED { and } between tokenize() and parse()
 
 
@@ -535,11 +622,53 @@ def unbrace(word: str) -> str:
     return word.replace(BRACE_OPEN, "{").replace(BRACE_CLOSE, "}")
 
 
+_SEQ_NUM = re.compile(r"(-?\d{1,18})\.\.(-?\d{1,18})(?:\.\.(-?\d{1,18}))?")
+_SEQ_CHR = re.compile(r"([A-Za-z])\.\.([A-Za-z])(?:\.\.(-?\d{1,18}))?")
+_SEQ_BUDGET = (2048, 32768)                   # values, and characters of the words they make: past either, the command is opaque
+_SEQ = {"left": _SEQ_BUDGET[0], "chars": _SEQ_BUDGET[1], "over": False, "off": False}   # what one command may still expand
+
+
+def _brace_sequence(body: str, limit: int):
+    """The values of a bash brace sequence `1..3`, `a..e`, `01..10`, `1..10..2` (the text between the braces), or None when `body`
+    is not one or has more than `limit` values. Zero padding as bash does it: an end with a leading zero pads to the wider end."""
+    num = _SEQ_NUM.fullmatch(body)
+    m = num or _SEQ_CHR.fullmatch(body)
+    if not m:
+        return None
+    x, y = m.group(1), m.group(2)
+    a, b = (int(x), int(y)) if num else (ord(x), ord(y))
+    step = abs(int(m.group(3) or 1)) or 1
+    if abs(b - a) // step + 1 > limit:
+        return None
+    vals = range(a, b + 1, step) if a <= b else range(a, b - 1, -step)
+    if not num:
+        return [chr(v) for v in vals]
+    width = max(len(x), len(y)) if any(t.lstrip("-").startswith("0") and len(t.lstrip("-")) > 1 for t in (x, y)) else 0
+    return [str(v).zfill(width) for v in vals]
+
+
 def brace_words(word: str, limit: int = 64) -> list:
-    """bash's {a,b} expansion of one word (nested groups included), on the unquoted braces tokenize() marked. A group
-    without a comma ({x}, {1..9}) and anything past `limit` results stay literal."""
+    """_brace_words, and when a sequence pushes a word past `limit` so that nothing of it expands, the word once more with the
+    sequences literal: its comma groups still expand (`~/.cache/{pip,{1..64}}`)."""
+    out = _brace_words(word, limit)
+    if len(out) == 1 and BRACE_OPEN in word and ".." in word and "{" in out[0] and not _LEGACY["on"]:
+        _SEQ["off"] = True
+        try:
+            out = _brace_words(word, limit)
+        finally:
+            _SEQ["off"] = False
+    return out
+
+
+def _brace_words(word: str, limit: int = 64, _work=None) -> list:
+    """bash's {a,b} expansion of one word (nested groups included), on the unquoted braces tokenize() marked, and of the
+    sequences {1..9} {a..c} {01..03} {1..9..2}. A group that is neither ({x}) and anything past `limit` results stay literal."""
     i = word.find(BRACE_OPEN)
     if i < 0 or word.count(BRACE_OPEN) > 6:           # past 6 groups the product explodes: keep the word literal
+        return [unbrace(word)]
+    _work = [4096] if _work is None else _work        # calls for this word: several 60-value sequences multiply (60 ** 6)
+    _work[0] -= 1
+    if _work[0] < 0 and _new():
         return [unbrace(word)]
     depth, j, commas = 0, i, []
     while j < len(word):
@@ -553,12 +682,27 @@ def brace_words(word: str, limit: int = 64) -> list:
         elif ch == "," and depth == 1:
             commas.append(j)
         j += 1
-    if depth or not commas:                          # unbalanced, {x} or a {1..9} range: literal; expand what follows
+    seq = None if depth or commas or _SEQ["off"] or _LEGACY["on"] else _brace_sequence(word[i + 1:j], limit)
+    if seq is not None:
+        _LEGACY["used"] += 1
+        if len(seq) > _SEQ["left"] or len(seq) * len(word) > _SEQ["chars"]:   # spent: literal, and parse() says it cannot judge
+            _SEQ["over"], seq = True, None
+    if seq is not None:                              # one word per value, then what follows
+        _SEQ["left"] -= len(seq)
+        _SEQ["chars"] -= len(seq) * len(word)
+        out = []
+        for v in seq:
+            more = _brace_words(word[:i] + v + word[j + 1:], limit, _work)
+            if len(out) + len(more) > limit:
+                return [unbrace(word)]
+            out += more
+        return out
+    if depth or not commas:                          # unbalanced, {x} or a sequence too long to expand: literal; expand what follows
         head = unbrace(word[:i + 1])
-        return [head + r for r in brace_words(word[i + 1:], limit)]
+        return [head + r for r in _brace_words(word[i + 1:], limit, _work)]
     out, last = [], i + 1
     for c in commas + [j]:
-        sub = brace_words(word[:i] + word[last:c] + word[j + 1:], limit)
+        sub = _brace_words(word[:i] + word[last:c] + word[j + 1:], limit, _work)
         if len(out) + len(sub) > limit:
             return [unbrace(word)]
         out += sub
@@ -593,9 +737,31 @@ class Cmd:
         p = self.piped_from
         if p is not None and p.name in ("echo", "printf"):
             parts.append(" ".join(p.args).replace("\\n", "\n") if p.name == "printf" else " ".join(p.args))
+        elif p is not None and p.name in ("realpath", "readlink") and not _LEGACY["on"]:
+            parts.extend(p.printed_paths())
         elif p is not None and p.name == "cat" and p.heredocs:
             parts.extend(p.heredocs)
         return "\n".join(parts)
+
+    def printed_paths(self) -> list:
+        """What `realpath X` / `readlink -f X` print: each operand made absolute. A plain `readlink X` prints the link's text, which
+        the command line does not hold."""
+        a = self.args
+        if self.remote or (self.name == "readlink" and not any(
+                x.startswith("--canon") or (x.startswith("-") and not x.startswith("--") and set(x) & set("fem")) for x in a)):
+            return []
+        out, i, plain = [], 0, False
+        while i < len(a):
+            x = a[i]
+            if not plain and x == "--":
+                plain = True
+            elif not plain and x in ("--relative-to", "--relative-base"):
+                i += 1
+            elif plain or not x.startswith("-"):
+                if "$" not in x and "`" not in x:          # not a path the command line holds
+                    out.append(_abspath(expand(x, {"HOME": HOME, "PWD": self.cwd}), self.cwd))
+            i += 1
+        return out
 
     @property
     def sudo(self):
@@ -659,6 +825,10 @@ def expand(word: str, vars_: dict) -> str:
     return VAR_RE.sub(value, word)
 
 
+class _SeqValues(list):
+    """The values of a `for` loop whose list was written with a brace sequence."""
+
+
 def expand_words(word: str, vars_: dict, limit: int = 32) -> list:
     """One word -> the words it stands for: braces first, then variables; a `for` variable gives one word per value."""
     out = []
@@ -667,6 +837,11 @@ def expand_words(word: str, vars_: dict, limit: int = 32) -> list:
         for m in VAR_RE.finditer(w):
             name = m.group(1) or m.group(2)
             vals = vars_.get(name)
+            if isinstance(vals, _SeqValues) and m.group(0) in variants[0]:
+                if len(variants) * len(vals) > _SEQ["left"]:    # spent: `$i` stays, and parse() says it cannot judge
+                    _SEQ["over"] = True
+                    continue
+                _SEQ["left"] -= len(variants) * len(vals) if len(variants) * len(vals) <= limit else 0
             if isinstance(vals, list) and vals and len(variants) * len(vals) <= limit:
                 variants = [v.replace(m.group(0), val) for v in variants for val in vals]
         out += [expand(v, vars_) for v in variants]
@@ -696,8 +871,68 @@ def _take_opts(words, i, with_value=(), no_value_ok=True, long_with_value=()):
     return i
 
 
-def unwrap(words, cwd, vars_, depth):
-    """Strip wrapper programs. -> (argv, cwd, wrappers, nested) ; nested = parsed commands of a `bash -c` string."""
+_ENV_LONG = {"--chdir": "C", "--split-string": "S", "--unset": "u"}
+
+
+def _env_option(words, j):
+    """The option of `env` at words[j] that takes a value: -> (letter "C" / "S" / "u" or "", value or None, words used). Short
+    options cluster (`-vC dir`, `-iC/dir`); a long one may be cut to any unambiguous beginning (`--ch=dir`, `--chd dir`)."""
+    w = words[j]
+    follow = words[j + 1] if j + 1 < len(words) else None
+    if w.startswith("--"):
+        name, eq, value = w.partition("=")
+        for full, letter in _ENV_LONG.items():
+            if len(name) > 2 and full.startswith(name):
+                return (letter, value, 1) if eq else (letter, follow, 2)
+        return "", None, 1
+    for n, ch in enumerate(w[1:], start=1):
+        if ch in "CSu":
+            return (ch, w[n + 1:], 1) if n + 1 < len(w) else (ch, follow, 2)
+    return "", None, 1
+
+
+def _env_split(text):
+    """The words `env -S text` runs: split at blanks, quotes removed."""
+    if len(text) <= 4096 and "\\'" not in text:      # env reads \' inside single quotes as a quote, shlex does not
+        try:
+            return shlex.split(text)
+        except ValueError:
+            pass
+    return text.split()
+
+
+def _time_options(words, i):
+    """The options of the `time` program from words[i]. -> (index of the command, the redirection -o / --output stands for, or
+    None): the file `time` writes its report to is a write like any other."""
+    path, append = None, False
+    while i < len(words) and words[i].startswith("-") and words[i] != "-":
+        w = words[i]
+        i += 1
+        if w == "--":
+            break
+        opt, value = "", None
+        if w.startswith("--"):
+            name, eq, tail = w.partition("=")
+            append = append or name == "--append"
+            opt = next((o for full, o in (("--output", "o"), ("--format", "f")) if len(name) > 2 and full.startswith(name)), "")
+            value = tail if eq else None
+        else:
+            for n, ch in enumerate(w[1:], start=1):
+                if ch in "of":
+                    opt, value = ch, w[n + 1:] or None
+                    break
+                append = append or ch == "a"
+        if opt and value is None:
+            value = words[i] if i < len(words) else ""
+            i += 1
+        if opt == "o" and value:
+            path = value
+    return i, (RedirOp(">>" if append else ">", "report"), path) if path else None      # its own report, not the command's output
+
+
+def unwrap(words, cwd, vars_, depth, writes=None):
+    """Strip wrapper programs. -> (argv, cwd, wrappers, nested) ; nested = parsed commands of a `bash -c` string.
+    `writes`, when given, collects redirections a wrapper makes itself (`time -o FILE`)."""
     wrappers, nested = [], []
     i = 0
     while i < len(words):
@@ -737,8 +972,8 @@ def unwrap(words, cwd, vars_, depth):
             continue
         if w0 == "env":
             wrappers.append("env")
-            j = i + 1
-            while j < len(words):
+            j, splits = i + 1, 0
+            while _LEGACY["on"] and j < len(words):          # the older reading of env's options
                 w = words[j]
                 if w in ("-u", "--unset"):
                     j += 2
@@ -748,9 +983,8 @@ def unwrap(words, cwd, vars_, depth):
                     j += 2
                 elif w.startswith("--chdir=") or (w.startswith("-C") and not w.startswith("--") and len(w) > 2):
                     cwd = _abspath(expand(w.split("=", 1)[1] if w.startswith("--") else w[2:], vars_), cwd)
-                    j += 1                           # env --chdir=dir cmd / env -Cdir cmd
+                    j += 1
                 elif w in ("-S", "--split-string"):
-                    # env -S 'cmd args' : the string is split into words that run
                     words = words[:j] + (words[j + 1].split() if j + 1 < len(words) else []) + words[j + 2:]
                 elif w.startswith("-") and w != "-":
                     j += 1
@@ -758,6 +992,32 @@ def unwrap(words, cwd, vars_, depth):
                     j += 1
                 else:
                     break
+            while not _LEGACY["on"] and j < len(words):
+                w = words[j]
+                if ASSIGN_RE.match(w):
+                    j += 1
+                    continue
+                if not w.startswith("-"):
+                    break
+                _LEGACY["used"] += 1
+                if w == "-":
+                    j += 1
+                    continue
+                if w == "--":
+                    j += 1
+                    while j < len(words) and ASSIGN_RE.match(words[j]):
+                        j += 1
+                    break
+                opt, value, used = _env_option(words, j)
+                if opt == "C" and value is not None:          # env -C dir / -vC dir / -iC/dir / --chd=dir
+                    cwd = _abspath(expand(value, vars_), cwd)
+                if opt == "S":                                # env -S 'cmd args': the string is split into words that run
+                    splits += 1
+                    if splits > 16:                           # each one rebuilds the word list
+                        raise ValueError("more env -S than the guard reads")
+                    words = words[:j] + _env_split(value or "") + words[j + used:]
+                else:
+                    j += used
             if j >= len(words):                      # `env` with no command prints the environment: that is the command
                 wrappers.pop()
                 return ["env"], cwd, wrappers, nested
@@ -776,9 +1036,20 @@ def unwrap(words, cwd, vars_, depth):
             wrappers.append("ionice")
             i = _take_opts(words, i + 1, with_value=("-c", "-n", "-p", "-P", "-u"))
             continue
+        if w0 == "exec" and words[i + 1:i + 2] and words[i + 1].startswith("-") and _new():
+            wrappers.append("exec")                  # exec [-cl] [-a name] cmd: `exec -a x rm -rf d` runs rm
+            i = _take_opts(words, i + 1, with_value=("-a",))
+            continue
         if w0 in ("nohup", "setsid", "exec", "builtin", "unbuffer", "chronic"):
             wrappers.append(w0)
             i = _take_opts(words, i + 1)
+            continue
+        if w0 == "time" and _new():                  # the keyword is taken off in close(); this is `sudo time -p cmd`, time -o f cmd
+            wrappers.append("time")
+            local = not any(w in REMOTE_WRAPPERS for w in wrappers)
+            i, path = _time_options(words, i + 1)
+            if path and writes is not None and local:
+                writes.append(path)
             continue
         if w0 == "command":
             if i + 1 < len(words) and words[i + 1] in ("-v", "-V"):
@@ -843,11 +1114,13 @@ def unwrap(words, cwd, vars_, depth):
                     break
             i = j
             continue
-        if w0 in ("docker", "podman") and depth < 6:
+        if w0 in ("docker", "podman", "docker-compose") and depth < 6:
             rest = [w for w in words[i + 1:]]
             k = 0
-            if rest[:1] == ["compose"]:
-                k = 1
+            if w0 == "docker-compose" or rest[:1] == ["compose"]:     # `compose -f x.yml -p y exec`: past its own options
+                k = 0 if w0 == "docker-compose" else 1
+                k = _take_opts(rest, k, with_value=("-f", "--file", "-p", "--project-name", "--env-file", "--profile",
+                                                    "--project-directory", "--ansi", "--parallel", "--progress"))
             if rest[k:k + 1] == ["exec"]:
                 j = i + 1 + k + 1
                 while j < len(words) and words[j].startswith("-"):
@@ -936,6 +1209,47 @@ def _bare_builtin(words):
     return words[i:]
 
 
+#: Commands whose operands are targets: a miss costs a file or a process. For these an argument that IS the value of a scalar
+#: variable of this command and holds whitespace (or IFS characters) is word-split as bash splits an unquoted `$X`. The tokenizer
+#: keeps no quoting, so no other command's arguments are split.
+SPLIT_ARGS = {"rm", "rmdir", "shred", "mv", "cp", "ln", "chmod", "chown", "truncate", "tee", "touch", "pkill", "kill", "killall", "dd"}
+
+
+def _split_known_args(argv, vars_):
+    """`X='-rf /d'; rm $X` is `rm -rf /d`."""
+    if len(argv) < 2 or os.path.basename(argv[0]) not in SPLIT_ARGS:
+        return argv
+    ifs = vars_.get("IFS") if isinstance(vars_.get("IFS"), str) else ""
+    spaced = re.compile("[" + re.escape(ifs) + r"\s]")
+    if not any(spaced.search(a) for a in argv[1:]):
+        return argv
+    values = {v for k, v in vars_.items() if isinstance(v, str) and k not in ("IFS", "PWD", "OLDPWD")
+              and not (k == "HOME" and v == HOME)}
+    seps = re.compile("[" + re.escape(ifs) + r"\s]+")
+    out = [argv[0]]
+    for a in argv[1:]:                    # the pieces, then the whole word: quoted, it is one path (`touch "$F"` with IFS=-)
+        out += [x for x in seps.split(a) if x] + [a] if a in values and spaced.search(a) else [a]
+    return out
+
+
+_CDPATH_BUDGET = 128
+_CDPATH = {"left": _CDPATH_BUDGET}       # `cd`s with a CDPATH that one command may look up (each one probes the disk)
+
+
+def _cd_target(target, cwd, cdpath):
+    """Where `cd target` goes: a relative target is looked up in CDPATH first (`CDPATH=$HOME cd .ssh`); the first entry whose
+    directory exists, else the target under cwd."""
+    if cdpath and isinstance(cdpath, str) and target and not os.path.isabs(target) and target.split("/", 1)[0] not in (".", ".."):
+        _CDPATH["left"] -= 1
+        if _CDPATH["left"] < 0:
+            raise ValueError("more cd with a CDPATH than the guard looks up")
+        for entry in cdpath.split(":", 16)[:16]:
+            found = _abspath(os.path.join(expand(entry, {}) if entry else cwd, target), cwd)
+            if os.path.isdir(found):
+                return found
+    return _abspath(target, cwd)
+
+
 def parse(command: str, cwd: str, vars_=None, depth=0, bodies=None):
     """Command string -> flat list of Cmd (including every substitution and every `bash -c` body).
     `bodies` is passed only for a $(...) body: its heredoc text was already cut out of the enclosing command."""
@@ -945,14 +1259,22 @@ def parse(command: str, cwd: str, vars_=None, depth=0, bodies=None):
     vars_.setdefault("PWD", cwd)
     if depth > 8:                                   # too deep to judge: an opaque command (rule opaque-command), not a pass
         return [Cmd(["__opaque__", "nesting deeper than 8 levels"], [], cwd, [], [])]
+    if depth == 0:
+        _SEQ["left"], _SEQ["chars"] = _SEQ_BUDGET
+        _SEQ["over"] = False
+        _CDPATH["left"] = _CDPATH_BUDGET
+        _ARITH["found"] = 0
     if bodies is None:
         bodies = {}
         toks, subs = tokenize(strip_heredocs(command, bodies))
     else:
         toks, subs = tokenize(strip_heredocs(command))
+    if _ARITH["found"] > _ARITH_MAX and not _LEGACY["on"]:
+        return [Cmd(["__opaque__", "more substitutions inside arithmetic than the guard reads"], [], cwd, [], [])]
     out = []
     seg_words, seg_redirs, seg_heredocs = [], [], []
     prev_cmd, pipe_pending = None, False
+    dirstack = []                                  # the directories pushd left behind, for popd
 
     def close(op):
         nonlocal seg_words, seg_redirs, seg_heredocs, cwd, prev_cmd, pipe_pending
@@ -961,8 +1283,17 @@ def parse(command: str, cwd: str, vars_=None, depth=0, bodies=None):
         seg_words, seg_redirs, seg_heredocs = [], [], []
         this = None
         skip = 0
-        while skip < len(words) and unbrace(words[skip]) in KEYWORDS:
+        while skip < len(words):
+            if words[skip] == "coproc" and _new():      # `coproc cmd`, `coproc NAME { ...`: what follows is a command like any
+                skip += 2 if words[skip + 2:skip + 3] and unbrace(words[skip + 2]) == "{" else 1
+                continue
+            if unbrace(words[skip]) not in KEYWORDS:
+                break
+            if words[skip] == "time":
+                while skip + 1 < len(words) and words[skip + 1] in ("-p", "--") and _new():
+                    skip += 1                           # `time -p cmd`, `time -- cmd`
             skip += 1                                   # (`{ ` * N: slicing per keyword was quadratic)
+        coproc = "coproc" in words[:skip]
         words = words[skip:]
         if words and words[0] == "function":           # `function f { body; }`: only the header goes, the body is code
             words = words[2:]
@@ -971,8 +1302,15 @@ def parse(command: str, cwd: str, vars_=None, depth=0, bodies=None):
         if words and words[0] in ("for", "select"):
             if len(words) >= 3 and words[2] == "in" and re.fullmatch(r"[A-Za-z_][A-Za-z0-9_]*", words[1]):
                 vals = [x for w in words[3:] for x in expand_words(w, vars_)]
+                if len(vals) > 32 and not _LEGACY["on"]:      # too many to substitute: keep the sequences literal
+                    _SEQ["off"] = True
+                    try:
+                        vals = [x for w in words[3:] for x in expand_words(w, vars_)]
+                    finally:
+                        _SEQ["off"] = False
                 if vals:
-                    vars_[words[1]] = vals             # the body's "$d" then stands for every value
+                    seq = not _LEGACY["on"] and any(BRACE_OPEN in w and ".." in w for w in words[3:])
+                    vars_[words[1]] = _SeqValues(vals) if seq else vals             # the body's "$d" then stands for every value
             words = []
         if words and words[0] == "case":
             words = []
@@ -983,22 +1321,57 @@ def parse(command: str, cwd: str, vars_=None, depth=0, bodies=None):
             words = []
         words = [x for w in words for x in expand_words(w, vars_)]
         redirs = [(o, expand(unbrace(t), vars_)) for o, t in redirs]
+        lead = 0
+        while lead < len(words) and ASSIGN_RE.match(words[lead]):
+            lead += 1                                  # `X=1 cd d`: the builtin behind the assignment still runs in this shell
         core = _bare_builtin(words)                    # `command cd d` / `builtin export V=x` run the builtin itself
+        if lead and words[lead:lead + 1] and words[lead] in ("cd", "pushd", "popd") and _new():
+            core = _bare_builtin(words[lead:])
         if core and core[0] in ("export", "local", "declare", "typeset", "readonly"):
             for w in core[1:]:                         # export D=~/x: later words may use $D
                 if ASSIGN_RE.match(w):
                     k, v = w.split("=", 1)
                     vars_[k] = expand(v, vars_)
+        if core and core[0] == "popd" and _new():      # back to where the last pushd of this command was; none known: cwd stays
+            rest = [w for w in core[1:] if w != "--"]
+            if dirstack and rest in ([], ["-n"]):
+                left = dirstack.pop()
+                if not rest:
+                    vars_["OLDPWD"] = cwd
+                    cwd = vars_["PWD"] = left
+            words = []
         if core and core[0] in ("cd", "pushd"):
             operands = [w for w in core[1:] if not (w.startswith("-") and w != "-" and len(w) <= 2)]
             target = operands[0] if operands else HOME
-            if target != "-":
+            if target == "-":
+                target = None
+            cdpath = vars_.get("CDPATH")
+            for w in words[:lead]:                     # `CDPATH=$HOME cd .ssh`
+                if w.startswith("CDPATH="):
+                    cdpath = w[7:]
+            cdpath = cdpath if cdpath and _new() else None
+            if core[0] == "pushd" and not operands and dirstack and _new():
+                target, cdpath = dirstack.pop(), None  # a bare pushd swaps with the top of the stack
+            if core[0] == "pushd" and core[1:2] == ["-n"] and _new():
+                dirstack.extend(_abspath(w, cwd) for w in core[2:3])     # -n: remembered, not entered
+                target = None
+            if target is not None:
+                if core[0] == "pushd":
+                    dirstack.append(cwd)
                 vars_["OLDPWD"] = cwd
-                cwd = _abspath(target, cwd)
+                cwd = _cd_target(target, cwd, cdpath)
                 vars_["PWD"] = cwd
             words = []
         if words or redirs:
-            argv, c_cwd, wrappers, nested = unwrap(words, cwd, vars_, depth)
+            writes = []
+            argv, c_cwd, wrappers, nested = unwrap(words, cwd, vars_, depth, writes)
+            redirs = redirs + writes
+            if coproc:
+                wrappers.insert(0, "coproc")
+            if not _LEGACY["on"]:
+                split = _split_known_args(argv, vars_)
+                if split != argv and _new():
+                    argv = split
             for c in nested:                         # the body of `docker exec c sh -c '...'` / `bash -xc '...'`
                 c.in_exec = c.in_exec or any(w in REMOTE_WRAPPERS for w in wrappers)
                 c.xtrace = c.xtrace or "xtrace" in wrappers
@@ -1018,6 +1391,8 @@ def parse(command: str, cwd: str, vars_=None, depth=0, bodies=None):
                         out.extend(parse(fed, c_cwd, dict(vars_), depth + 1))
                 if pipe_pending and prev_cmd is not None:
                     prev_cmd.piped_to = this
+                    if prev_cmd.name in ("realpath", "readlink"):
+                        _new()                        # its operands are read as what the next stage is fed
                 out.append(this)
         if this is None and pipe_pending and prev_cmd is not None:
             prev_cmd.piped_opaque = True              # its output goes into code that is not the next parsed stage
@@ -1051,6 +1426,8 @@ def parse(command: str, cwd: str, vars_=None, depth=0, bodies=None):
                 c.captured = True                 # its stdout feeds a word, not the terminal
                 c.consumers = users               # ...of these commands (those whose words hold the substitution); [] = unclear
             out.append(c)
+    if depth == 0 and _SEQ["over"]:
+        out.append(Cmd(["__opaque__", "more brace sequences than the guard expands"], [], cwd, [], []))
     return out
 
 
@@ -1429,42 +1806,67 @@ def evaluate(ctx: Ctx, rules=None, disabled=None, strict=None):
         command = _nonul(ctx.tool_input.get("command") or "")
         if command != (ctx.tool_input.get("command") or ""):
             ctx.tool_input = dict(ctx.tool_input, command=command)      # rules that read the raw text see what bash runs
-        def read(mask_off):
-            _MASK["skipped"], _MASK["off"] = 0, mask_off
+        def read(mask_off, legacy=False):
+            _MASK["skipped"], _MASK["off"], _LEGACY["on"] = 0, mask_off, legacy
             try:
                 return parse(command, ctx.cwd)
             except Exception as e:                       # RecursionError on absurd nesting: unreadable is "ask", not a pass
                 if strict:
                     raise
+                _new()                                   # whatever broke: the old reading is judged as well
                 return [Cmd(["__opaque__", f"the parser could not read it ({type(e).__name__})"], [], ctx.cwd, [], [])]
             finally:
-                _MASK["off"] = False
+                _MASK["off"] = _LEGACY["on"] = False
 
-        cmds = [read(False)]
-        if _MASK["skipped"]:
-            # A `<<WORD` that the quote mask took for text inside a quoted word. Tracking bash's quoting from outside is a
-            # guess, so the command is ALSO judged as if that `<<` opened a heredoc; a refusal from either reading stands.
-            cmds.append(read(True))
-    for r in rules:
-        decision = overrides.get(r.id, r.decision)
-        if r.id in disabled or decision not in SEVERITY or ctx.tool not in r.tools:
-            continue                                       # "off" (or anything unknown) in decisions: the rule is off
-        if cmds is None:
+        _LEGACY["used"] = 0
+        readings = [(read(False), False)]
+        skipped = _MASK["skipped"]
+        if skipped:
+            # A `<<WORD` that the quote mask took for text inside a quoted word. Tracking bash's quoting from outside is a guess
+            # (backticks, case patterns, comments), so the command is ALSO judged as if that `<<` opened a heredoc, and a
+            # refusal from either reading stands (an apostrophe inside backticks hid a real heredoc and the rm after it).
+            readings.append((read(True), False))
+        if _LEGACY["used"]:                          # a construct was read the new way: the old reading is judged too
+            readings.append((read(False, True), True))
+            if skipped:
+                readings.append((read(True, True), True))
+        seen = set()
+        for cmds, legacy in readings:
+            _LEGACY["on"] = legacy                   # rules call stdin_text() and tokenize() while they judge
+            for c in cmds:                                   # `xargs rm -rf <<< "$HOME/x"`, `xargs rm <<EOF`: the text is the operand
+                if "xargs" in c.wrappers and c.argv:         # list, so every rule sees the words as the arguments they become
+                    try:
+                        fed = (c.stdin_text() or "").split()[:200]
+                        if fed:
+                            c.argv = list(c.argv) + [expand(w, {"HOME": HOME, "PWD": c.cwd}) for w in fed]
+                    except Exception:
+                        if strict:
+                            raise
+            for r in rules:
+                decision = overrides.get(r.id, r.decision)
+                if r.id in disabled or decision not in SEVERITY or "Bash" not in r.tools or r.id in seen:
+                    continue                             # one hit per rule, whichever reading gives it
+                if r.whole:
+                    d = _call(r, [c.local_view() for c in cmds] if r.host else cmds, ctx, strict)
+                    if d:
+                        hits.append(Hit(r, d if isinstance(d, str) else "", None, decision))
+                        seen.add(r.id)
+                    continue
+                for c in cmds:
+                    d = _call(r, c.local_view() if r.host else c, ctx, strict)
+                    if d:
+                        hits.append(Hit(r, d if isinstance(d, str) else "", c, decision))
+                        seen.add(r.id)
+                        break
+        _LEGACY["on"] = False
+    else:
+        for r in rules:
+            decision = overrides.get(r.id, r.decision)
+            if r.id in disabled or decision not in SEVERITY or ctx.tool not in r.tools:
+                continue                                 # "off" (or anything unknown) in decisions: the rule is off
             d = _call(r, None, ctx, strict)
             if d:
                 hits.append(Hit(r, d if isinstance(d, str) else "", None, decision))
-            continue
-        for reading in cmds:                               # one hit per rule, whichever reading gives it
-            if r.whole:
-                d = _call(r, [c.local_view() for c in reading] if r.host else reading, ctx, strict)
-                if d:
-                    hits.append(Hit(r, d if isinstance(d, str) else "", None, decision))
-                    break
-                continue
-            hit = next(((d, c) for c in reading for d in [_call(r, c.local_view() if r.host else c, ctx, strict)] if d), None)
-            if hit:
-                hits.append(Hit(r, hit[0] if isinstance(hit[0], str) else "", hit[1], decision))
-                break
     return hits
 
 

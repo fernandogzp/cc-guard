@@ -10,6 +10,7 @@ import sys
 import tempfile
 import time
 import unittest
+import unittest.mock
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 sys.path.insert(0, HERE)
@@ -474,7 +475,7 @@ class Parser11(unittest.TestCase):
         self.assertEqual(self.cmds("rm -rf /tmp/{a,b}")[0].args, ["-rf", "/tmp/a", "/tmp/b"])
         self.assertEqual(self.cmds("mv /tmp/x{,.old}")[0].args, ["/tmp/x", "/tmp/x.old"])
         self.assertEqual(self.cmds("echo '{\"a\":1,\"b\":2}'")[0].args, ['{"a":1,"b":2}'])
-        self.assertEqual(self.cmds("echo ${HOME}/x {1..3} {x}")[0].args, [H + "/x", "{1..3}", "{x}"])
+        self.assertEqual(self.cmds("echo ${HOME}/x {1..3} {x}")[0].args, [H + "/x", "1", "2", "3", "{x}"])
 
     def test_loop_and_exported_variables_reach_the_body(self):
         self.assertEqual(self.cmds('for d in /tmp/a /tmp/b; do rm -rf "$d"; done')[0].args, ["-rf", "/tmp/a", "/tmp/b"])
@@ -892,6 +893,166 @@ class Review115(unittest.TestCase):
         with self.assertRaises(ValueError):                  # past the depth cap: evaluate() answers "ask"
             G.strip_heredocs('"$(\n' * 20000)
         self.assertLess(time.process_time() - start, 5)
+
+
+class Parser115Constructs(unittest.TestCase):
+    """Constructs the guard read differently from bash. The older reading is judged beside the newer one."""
+
+    def test_a_line_continuation_in_double_quotes_vanishes(self):
+        self.assertEqual(G.parse('echo "cc-gu\\\nard"', H)[0].args, ["cc-guard"])
+
+    def test_constructs_are_read_as_bash_reads_them(self):
+        H_ = H
+        P = lambda c, cwd=H_: G.parse(c, cwd)
+        argv = lambda c: [x.argv for x in P(c)]
+        opaque = lambda c: any(x.name == "__opaque__" for x in P(c))
+        # (a) arithmetic
+        for s in [": $(( $(rm -rf /tmp/a) 0 ))", 'echo "$(( $(rm -rf /tmp/a) 0 ))"', "echo $((rm -rf /tmp/a); echo)",
+                  'echo "$((rm -rf /tmp/a); echo)"', "echo $((rm -rf /tmp/a) | cat)", ": $(( `rm -rf /tmp/a` + 1 ))",
+                  ": $(( $(( $(rm -rf /tmp/a) )) + 1 ))"]:
+            self.assertIn("rm", [x.name for x in P(s)], s)
+        self.assertEqual(argv('echo $((1+2)) "$((3 * 4))" $(( (1+2) * 3 ))'), [["echo", "$((...))", "$((...))", "$((...))"]])
+        self.assertRaises(ValueError, P, "echo " + "$(( " * 20 + "1" + " ))" * 20)
+        # (b) backslash-newline
+        self.assertEqual(P('touch "/h/cc-gu\\\nard/off"')[0].args, ["/h/cc-guard/off"])
+        self.assertEqual(P("touch '/h/cc-gu\\\nard'")[0].args, ["/h/cc-gu\\\nard"])          # single quotes keep it
+        # (c) brace sequences
+        self.assertEqual(P("echo {1..3} {a..c} {01..03} {1..9..4} {3..1} {c..a..2}")[0].args,
+                         ["1", "2", "3", "a", "b", "c", "01", "02", "03", "1", "5", "9", "3", "2", "1", "c", "a"])
+        self.assertEqual(P("echo p{i..i}p x{1..2}{a..b}")[0].args, ["pip", "x1a", "x1b", "x2a", "x2b"])
+        self.assertEqual(P("echo {-2..1} {08..10}")[0].args, ["-2", "-1", "0", "1", "08", "09", "10"])
+        self.assertEqual(len(P("echo {1..64}")[0].args), 64)
+        self.assertEqual(P("echo {1..65} {1..3..x}")[0].args, ["{1..65}", "{1..3..x}"])                 # past the cap: as it is
+        self.assertEqual(P('echo "{1..3}" {1..3 {1.. {a..} {1..2..}')[0].args, ["{1..3}", "{1..3", "{1..", "{a..}", "{1..2..}"])
+        self.assertEqual(P("echo {1..3,x}")[0].args, ["1..3", "x"])
+        self.assertEqual(P("echo {1.." + "9" * 5000 + "}")[0].name, "echo")
+        self.assertTrue(opaque("echo " + "{1..60} " * 200))                                             # the shared budget
+        self.assertFalse(opaque("echo {1..60} {1..60}"))                                                # ...is per command
+        # (d) wrappers
+        for s in ["coproc rm -rf /tmp/x", "coproc NAME { rm -rf /tmp/x; }", "coproc { rm -rf /tmp/x; }", "time -p rm -rf /tmp/x",
+                  "time -p -- rm -rf /tmp/x", "sudo time -o /tmp/t rm -rf /tmp/x", "exec -a x rm -rf /tmp/x",
+                  "exec -cl -a x rm -rf /tmp/x", "exec -c rm -rf /tmp/x"]:
+            self.assertEqual(argv(s), [["rm", "-rf", "/tmp/x"]], s)
+        self.assertEqual(P("coproc sudo timeout 10 ls /root")[0].wrappers, ["coproc", "sudo", "timeout"])
+        self.assertEqual(argv("time ls"), [["ls"]])
+        self.assertEqual(P("exec > /tmp/log 2>&1")[0].argv, [])
+        # (e) pushd / popd
+        self.assertEqual([c.cwd for c in P("pushd /tmp; ls; popd; ls")], ["/tmp", H_])
+        self.assertEqual(P("cd /var; pushd /tmp; pushd /usr; popd; ls; popd; ls")[-2].cwd, "/tmp")
+        self.assertEqual(P("cd /var; pushd /tmp; pushd /usr; popd; popd; ls")[-1].cwd, "/var")
+        self.assertEqual(P("popd; ls", "/var")[-1].cwd, "/var")
+        self.assertEqual(P("cd /tmp; popd; ls")[-1].cwd, "/tmp")
+        self.assertEqual(P("pushd /tmp; popd; popd; ls")[-1].cwd, H_)
+        self.assertEqual(P("pushd /tmp; pushd; ls")[-1].cwd, H_)                                       # a bare pushd swaps
+        self.assertEqual(P("pushd -n /tmp; ls; popd; ls")[-1].cwd, "/tmp")
+        # (f) word splitting, for the closed list only
+        self.assertEqual(argv("X='-rf /tmp/d'; rm $X /tmp/e")[-1], ["rm", "-rf", "/tmp/d", "-rf /tmp/d", "/tmp/e"])
+        self.assertEqual(argv("X='-9 123'; kill $X")[-1], ["kill", "-9", "123", "-9 123"])
+        self.assertEqual(argv("IFS=,; X='-rf,/tmp/d'; rm $X")[-1], ["rm", "-rf", "/tmp/d", "-rf,/tmp/d"])
+        self.assertEqual(argv("X='-rf /tmp/d'; echo $X")[-1], ["echo", "-rf /tmp/d"])
+        self.assertEqual(argv("X='a b'; rm 'a b c'")[-1], ["rm", "a b c"])                             # not exactly the value
+        self.assertEqual(argv("rm 'a b'")[-1], ["rm", "a b"])
+        # (g) CDPATH
+        with tempfile.TemporaryDirectory() as d:
+            os.makedirs(d + "/b/sub")
+            self.assertEqual(P(f"CDPATH={d}/a:{d}/b cd sub; ls", "/var")[-1].cwd, d + "/b/sub")
+            self.assertEqual(P(f"export CDPATH={d}/b; cd sub; ls", "/var")[-1].cwd, d + "/b/sub")
+            self.assertEqual(P(f"CDPATH={d}/b; pushd sub; ls", "/var")[-1].cwd, d + "/b/sub")
+            self.assertEqual(P(f"CDPATH={d}/b cd ./sub; ls", "/var")[-1].cwd, "/var/sub")
+            self.assertEqual(P(f"CDPATH={d}/a cd sub; ls", "/var")[-1].cwd, "/var/sub")
+            self.assertEqual(P(f"CDPATH={d}/b cd /tmp; ls", "/var")[-1].cwd, "/tmp")
+        # (h) env
+        for s in ["env -vC /srv ls", "env -iC/srv ls", "env --ch=/srv ls", "env --chd /srv ls", "env -u A -C /srv ls",
+                  "env - A=1 -- ls"]:
+            self.assertEqual(argv(s), [["ls"]], s)
+            self.assertEqual(P(s)[0].cwd, H_ if s.startswith("env - ") else "/srv", s)
+        for s in ["env -vS 'rm -rf /tmp/x'", "env -S 'rm -rf /tmp/x'", "env --split-string='rm -rf /tmp/x'",
+                  "env --split-string 'rm -rf \"/tmp/x\"'", "env -S'-i rm -rf /tmp/x'"]:
+            self.assertEqual(argv(s), [["rm", "-rf", "/tmp/x"]], s)
+        self.assertEqual(argv("env -uHOME ls"), [["ls"]])
+        # (i) realpath / readlink -f feed the next stage as echo does
+        fed = lambda c: P(c, "/var")[-1].stdin_text().split()
+        self.assertEqual(fed("realpath /tmp/a b | xargs rm"), ["/tmp/a", "/var/b"])
+        self.assertEqual(fed("readlink -f ~/.ssh | xargs rm"), [G.HOME + "/.ssh"])
+        self.assertEqual(fed("realpath --relative-to /x /tmp/a | xargs rm"), ["/tmp/a"])
+        self.assertEqual(fed("readlink /tmp/a | xargs rm"), [])
+
+    def test_the_old_reading_is_judged_beside_the_new_one(self):
+        """For each construct: a command only the older reading refuses and one only the new reading refuses; both denied."""
+
+        class Forced(dict):                       # "on" cannot be changed: every reading is the old one, or every one the new
+            def __setitem__(self, k, v):
+                if k != "on":
+                    super().__setitem__(k, v)
+
+        def denied(s, forced=None, rule=None):
+            ctx = G.Ctx(tool="Bash", tool_input={"command": s}, cwd=H, attended=False, fixtures={})
+            switch = dict(G._LEGACY) if forced is None else Forced(on=forced, used=0)
+            with unittest.mock.patch.object(G, "_LEGACY", switch):
+                hits = G.evaluate(ctx, disabled=set(), strict=False)
+            return rule in [h.rule.id for h in hits] if rule else G.verdict(hits, False)[0] == "deny"
+
+        rm, off = "rm -rf ", "~/.config/cc-guard/off"
+        cases = {   # construct: (only the old reading refuses, only the new reading refuses)
+            "arithmetic": (": " + "$(( " * 10 + "1" + " ))" * 10 + "; rm -rf ~/.ssh", ": $(( $(rm -rf ~/.ssh) 0 ))"),
+            "braces": ("timeout {1..3} rm -rf ~/.ssh", rm + "~/.ss{h..h}"),
+            "coproc": ("coproc cat " + off, "coproc " + rm + "~/.ssh"),
+            "time": ("time -p cat " + off, "time -p " + rm + "~/.ssh"),
+            "exec": ("exec -a x cat " + off, "exec -a x " + rm + "~/.ssh"),
+            "popd": ("cd /tmp; pushd ~; false && popd; rm -rf .ssh", "cd ~; pushd /tmp; popd; rm -rf .ssh"),
+            "cdpath": ("CDPATH=/usr; unset CDPATH; cd ~/.local; cd lib; rm -rf cc-guard", "cd /tmp; CDPATH=$HOME cd .ssh && rm -rf id_ed25519"),
+            "env": ("env -aC rm -rf ~/.ssh", "env -vC " + H + " rm -rf .ssh"),
+            "realpath": ("realpath /tmp/k | xargs cp /tmp/x ~/.ssh/id_ed25519", "realpath ~/.ssh | xargs rm -rf"),
+        }
+        for name, (old_only, new_only) in cases.items():
+            with self.subTest(name):
+                # the rule that the old reading alone gives for one command and the new reading alone for the other
+                rule = {"coproc": "guard-switch", "time": "guard-switch", "exec": "guard-switch", "cdpath": "guard-switch", "realpath": None}.get(name, "protected-delete")
+                if name == "realpath":
+                    self.assertEqual([denied(old_only), denied(old_only, True), denied(old_only, False)], [True, True, False], old_only)
+                    self.assertEqual([denied(new_only), denied(new_only, True), denied(new_only, False)], [True, False, True], new_only)
+                    continue
+                self.assertEqual([denied(old_only, f, rule) for f in (None, True, False)], [True, True, False], old_only)
+                r2 = "protected-delete"
+                self.assertEqual([denied(new_only, f, r2) for f in (None, True, False)], [True, False, True], new_only)
+                self.assertTrue(denied(old_only) and denied(new_only), name)
+        # word splitting keeps the whole word beside its pieces, so the new reading of it only adds words
+        split = f"P='/tmp/x {H}/.ssh'; rm -rf $P"
+        self.assertEqual([denied(split, f) for f in (None, True, False)], [True, False, True])
+        self.assertEqual(G.parse(split, H)[-1].argv, ["rm", "-rf", "/tmp/x", H + "/.ssh", f"/tmp/x {H}/.ssh"])
+
+    def test_one_extra_reading_and_only_when_a_new_construct_was_read(self):
+        def readings(s):
+            ctx = G.Ctx(tool="Bash", tool_input={"command": s}, cwd=H, attended=True, fixtures={})
+            with unittest.mock.patch.object(G, "parse", wraps=G.parse) as p:
+                G.evaluate(ctx, rules=[], disabled=set(), strict=False)
+            return sum(1 for c in p.call_args_list if len(c.args) == 2)     # the top level calls; nested ones pass more
+
+        for s in ["ls -l", "echo {a,b}; cd /tmp; pushd /usr", "env FOO=1 ls", "time ls", "exec > /tmp/l", "rm 'a b'"]:
+            self.assertEqual(readings(s), 1, s)
+        for s in ["echo $((1+2))", "echo {1..3}", "coproc ls", "time -p ls", "popd", "env -i ls", "CDPATH=/tmp cd x"]:
+            self.assertEqual(readings(s), 2, s)
+
+    def test_what_only_the_new_reading_finds_is_budgeted(self):
+        opaque = lambda c: any(x.name == "__opaque__" for x in G.parse(c, H))
+        self.assertFalse(opaque("echo " + "$((a);b)" * 32))
+        self.assertTrue(opaque("echo " + "$((a);b)" * 33))
+        self.assertFalse(opaque("for i in {1..30}; do echo $i; done; " * 10))
+        self.assertTrue(opaque("for i in {1..30}; do echo $i; done; " * 80))
+        self.assertFalse(opaque("for i in a b c; do echo $i; done; " * 800))        # a list without a sequence: as before
+
+    def test_review_costs_end_quickly_or_opaque(self):
+        deep = "1" * 90000
+        for _ in range(7):
+            deep = "$(echo " + "$((" * 8 + deep + "))" * 8 + ")"
+        for s in ["rm " + ("/tmp/" + "b/" * 150 + "{1..64} ") * 64, "env " + "-S- " * 24000, "echo " + deep,
+                  "CDPATH=" + ":".join("/a%x" % i for i in range(16)) + "; " + "cd x;cd /;" * 10000,
+                  "echo " + "$((a);b)" * 2000, "echo " + "$(($(a)))" * 2000]:
+            ctx = G.Ctx(tool="Bash", tool_input={"command": s[:100000]}, cwd=H, attended=True, fixtures={})
+            t0 = time.process_time()
+            hits = G.evaluate(ctx, disabled=set(), strict=False)
+            secs = time.process_time() - t0
+            self.assertTrue(secs < 3.0, (s[:60], secs, [h.rule.id for h in hits]))     # 3 s: a loaded box; measured < 1 s
 
 
 class Packaging(unittest.TestCase):
