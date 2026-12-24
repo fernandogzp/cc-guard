@@ -168,7 +168,7 @@ must not:
 
 ```
 $ python3 cc_guard.py test
-cc-guard test: 1286/1286 examples ok, 57 rules, 0 failure(s)
+cc-guard test: 1292/1292 examples ok, 57 rules, 0 failure(s)
 ```
 
 The unit tests cover the hook's input and output, the parser, the config, rules of your own, a real
@@ -177,10 +177,10 @@ git repository for the work-tree probe, and the two companions:
 ```
 $ python3 -m unittest -q test_cc_guard
 ----------------------------------------------------------------------
-Ran 103 tests in 70.670s
+Ran 103 tests in 49.137s
 
 OK
-cc-guard test: 1286/1286 examples ok, 57 rules, 0 failure(s)
+cc-guard test: 1292/1292 examples ok, 57 rules, 0 failure(s)
 ```
 
 `check` shows what the hook would say about one command. A denied or asked command exits with code 3:
@@ -272,8 +272,8 @@ This run used a throwaway home directory, to show what it does:
 $ HOME=/tmp/ccg-demo/fake-home ./install.sh
 
 OK
-cc-guard test: 1286/1286 examples ok, 57 rules, 0 failure(s)
-cc-guard test: 1286/1286 examples ok, 57 rules, 0 failure(s)
+cc-guard test: 1292/1292 examples ok, 57 rules, 0 failure(s)
+cc-guard test: 1292/1292 examples ok, 57 rules, 0 failure(s)
 installed b212aa1 2026-12-07T16:12:43Z -> /tmp/ccg-demo/fake-home/.local/lib/cc-guard
 $ ls /tmp/ccg-demo/fake-home/.local/lib/cc-guard /tmp/ccg-demo/fake-home/.local/bin
 /tmp/ccg-demo/fake-home/.local/bin:

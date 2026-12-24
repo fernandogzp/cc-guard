@@ -431,7 +431,10 @@ def _protected_any(cmd, ctx, decision):
       "this deletes, moves away, truncates or replaces live state",
       "leave it; if it really must go, a human does it (the paths are listed under protected_paths in the config)",
       "happened to us: a 'cache' cleanup deleted a live search index",
-      block=['echo "$(grep -c case in)"; rm -rf ~/.ssh', 'echo "$(case $a in (x) ls;; esac)"; rm -rf ~/.ssh', "for s in bash sh; do $s <<< 'rm -rf ~/.ssh'; done", '(command cd /tmp); rm -rf .ssh', '(cd /tmp && ls); rm -rf .ssh', "for p in " + " ".join(f"ls{i}" for i in range(39)) + " rm; do $p -rf ~/.ssh; done", "xargs rm -rf <<< '" + "a " * 300 + f"{H}/.ssh'", 
+      block=["(case $x in a) cd /tmp;; esac); rm -rf .ssh", "for p in ls rm; do /bin/$p -rf ~/.ssh; done",
+             'for p in ls rm; do bash -c "$p -rf ~/.ssh"; done', "(for p in ls rm; do case $p in r*) echo;; esac; $p -rf ~/.ssh; done)",
+             '(X="-rf $HOME/.ssh"; case $x in a) ls;; esac; rm $X)', 'echo "$(case $a in x) case $b in y) rm -rf ~/.ssh;; esac;; esac)"',
+             'echo "$(grep -c case in)"; rm -rf ~/.ssh', 'echo "$(case $a in (x) ls;; esac)"; rm -rf ~/.ssh', "for s in bash sh; do $s <<< 'rm -rf ~/.ssh'; done", '(command cd /tmp); rm -rf .ssh', '(cd /tmp && ls); rm -rf .ssh', "for p in " + " ".join(f"ls{i}" for i in range(39)) + " rm; do $p -rf ~/.ssh; done", "xargs rm -rf <<< '" + "a " * 300 + f"{H}/.ssh'", 
              ': $(( $(rm -rf ~/.ssh) 0 ))', 'echo "$(( $(rm -rf ~/.ssh) 0 ))"', 'echo $((rm -rf ~/.ssh); echo)', 'rm -rf "$HOME/.s\\\nsh"', 'rm -rf ~/.ss{h..h}', 'coproc rm -rf ~/.ssh', 'coproc NAME { rm -rf ~/.ssh; }', 'time -p rm -rf ~/.ssh', 'exec -a x rm -rf ~/.ssh', 'sudo time -o /tmp/t rm -rf ~/.ssh', 'cd ~; pushd /tmp; popd; rm -rf .ssh', 'P="/tmp/x $HOME/.ssh"; rm -rf $P', 'CDPATH=$HOME cd .ssh && rm -rf id_ed25519', 'env -vC $HOME rm -rf .ssh', f"env -S 'rm -rf {H}/.ssh'", f"env --split-string='rm -rf {H}/.ssh'", 'realpath ~/.ssh | xargs rm -rf', 'rm -rf ~/{.ssh,x{1..80}}', 
              'docker exec -i db tee /x > ~/.ssh/authorized_keys', 'rm -rf /usr/*', 'rm -rf /var/*', 'rm -rf ~/.local/*', "find ~ -name '*.jsonl' -delete", 'find ~/.claude -type f -delete', "bash -euo pipefail -c 'rm -rf ~/data/index'", "bash -c -- 'rm -rf ~/data/index'", 'sudo -iu ubuntu rm -rf ~/data/index', 'sudo -Hu deploy rm -rf ~/data/index', 'rm -rf ~/data/{index,tmp}', 'mv ~/data/index{,.old}', 'for d in ~/data/index ~/tmp; do rm -rf "$d"; done', 'rm ~/notes/log/*.md', 'export D=~/data/index; rm -rf $D', 'cp /tmp/o.db ~/data/store.db', 'mv /tmp/o.db ~/data/store.db', 'tee ~/data/store.db < /dev/null', 'dd if=/tmp/o.db of=$HOME/data/store.db', 'echo ~/data/index | xargs rm -rf', "find ~/data/index -name '*.tmp' -print0 | xargs -0 rm -f", 'cat <<X | bash\nrm -rf ~/data/index\nX', "echo 'rm -rf ~/data/index' | bash", 'function f { rm -rf ~/data/index; }', "flock /tmp/l -c 'rm -rf ~/data/index'", 'find -L ~/data/index -delete', 'cd -- ~/data && rm -rf index', 'cd ~/data && rm -rf $PWD/index', 'sudo rm -rf /var/lib', 'rm ~/.ssh/id_ed25519', 'rm -rf ~/.config', 'rm -rf ~/.ssh', 'X="rm -rf"; $X ~/.ssh', 'rm -rf /usr', 'mv /tmp/keys ~/.ssh/authorized_keys', "rm -rf ~/data/index", "rm -rf ~/data/*", f"rm -rf {H}/data", "find ~/data/index -name '*.tmp' -delete",
              "cd ~/data && rm -rf index", "rm ~/.claude/projects/-proj/abc.jsonl", "mv ~/data/store.db /tmp/",
@@ -1333,6 +1336,18 @@ def _named_at_run_time(cmd, ctx):
     return out
 
 
+_CLASS = re.compile(r"\[\^?\]?(?:\[:\w+:\]|[^\]])*\]")
+_POSIX = {"alnum": "A-Za-z0-9", "alpha": "A-Za-z", "digit": "0-9", "upper": "A-Z", "lower": "a-z", "space": " ", "blank": " ", "xdigit": "0-9A-Fa-f"}
+
+
+def _matches_equals(cls):
+    """Can this bracket expression match "="? Then a pattern that ends at an "=" may run through a value and stop at its last one."""
+    try:
+        return re.compile(re.sub(r"\[:(\w+):\]", lambda m: _POSIX.get(m.group(1), "=" ), cls)).search("=") is not None
+    except re.error:
+        return True
+
+
 def _names_only_pattern(pat):
     """A `grep -o` pattern whose matches are names: every branch ends at the "=" and nothing in it can cross one, or it is made of
     literal words and capitals, or it is the usual "everything before the =" (`^[^=]*`, `^[A-Za-z_]+`)."""
@@ -1344,10 +1359,11 @@ def _names_only_pattern(pat):
         return True                                  # `^VITE_[A-Z0-9_]+`: from the start of the line, and nothing in it matches "="
     body = pat[1:-1] if pat.startswith("(") and pat.endswith("=)") and pat.count("(") == 1 else pat
     if body.endswith("="):
-        top = re.sub(r"\\?\([^()]*\)", "G", body)
-        return all(b.endswith("=") and "=" not in b[:-1] for b in re.split(r"\\?\|", top)) and body.count("=") == len(re.findall(r"=(?=$|\)|\\?\|)|\[\^=", body)) and \
-            all(re.fullmatch(r"\[(?:\^=|(?:A-Z|a-z|0-9|[\w.])+-?)\]", k) for k in re.findall(r"\[[^\]]*\]", body)) and \
-            not re.search(r"(?<!\\)\.|\\[SWD]|\[\^", re.sub(r"\[\^=[^\]]*\]", "N", body))
+        classes = _CLASS.findall(body)
+        flat = _CLASS.sub("C", body)
+        branches = re.split(r"\\?\|", re.sub(r"\\?\([^()]*\)", lambda m: "C" if "C" in m.group(0) else "G", flat))
+        return all(not _matches_equals(k) for k in classes) and "=" not in re.sub(r"=(?=$|\)|\\?\|)", "", flat) and \
+            not re.search(r"(?<!\\)\.|\\[SWD]", flat) and all(b.endswith("=") and ("C" not in b or b.startswith("^") or pat.startswith("^")) for b in branches)
     upper = re.sub(r"\[(?:A-Z|_)+\]|\\b", "A", pat)
     return not re.search(r"\[|(?<!\\)\.|\\[swSWd]|=", upper)
 

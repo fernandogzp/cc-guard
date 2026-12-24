@@ -26,7 +26,7 @@
 - Tokenizing 100,000 backticks and skipping a run of 100,000 `{ ` take under a second (the hook has a 20 second timeout
   and fails open). In 1.1.4 the time grew with the square of the run: 50,000 backticks took 5.7 seconds and 50,000 `{ `
   took 5.0, because the word being built was copied once per substitution and the keyword list was sliced once per brace.
-- A loop variable with several values in program position is one command per value (up to 256 values; past that the
+- A loop variable with several values in program position is one command per value (up to 64 values; past that the
   command is asked about), and an `IFS` set in the command is
   honoured. `for J in 'echo x' 'touch ~/.config/cc-guard/off'; do $J; done` and `IFS=,; J="touch,$HOME/.config/cc-guard/off"; $J`
   passed. `for p in ls rm; do $p -rf ~/.ssh; done` was judged as `ls` alone.

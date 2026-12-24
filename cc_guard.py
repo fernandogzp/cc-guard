@@ -135,6 +135,17 @@ _MASK = {"skipped": 0, "off": False}    # heredoc starts the quote mask skipped 
 _MASK_DEPTH = 200
 
 
+_BEFORE_COMMAND = re.compile(r"(?:^|[();&|\n{`]|(?<![\w./-])(?:do|then|else|elif|if|while|until|time|coproc|!))$")
+
+
+def _command_start(s: str, j: int) -> bool:
+    """Can a command start at s[j]? Only there is `case` a keyword: in `grep -c case in f` it is a word."""
+    k = j
+    while k > 0 and (s[k - 1] in " \t" or (s[k - 1] == "\n" and k > 1 and s[k - 2] == "\\")):
+        k -= 2 if s[k - 1] == "\n" else 1
+    return k == 0 or bool(_BEFORE_COMMAND.search(s[max(0, k - 9):k]) and (k <= 9 or not re.fullmatch(r"\w+", s[k - 9:k])))
+
+
 def _unquoted_mask(line: str, state):
     """Which characters of `line` are shell syntax and not inside a quoted word. `state` = [quote, stack] carried over from the
     previous line and changed IN PLACE (a quote or a `$(` may span lines; copying the stack per line was quadratic). `quote` is
@@ -210,7 +221,7 @@ def _unquoted_mask(line: str, state):
                     m = _CASE_WORD.match(line, i)
                     if m:
                         w = m.group(0)
-                        if w == "case":
+                        if w == "case" and _command_start(line, i):
                             top[2] += 1
                         elif w == "in" and top[2]:
                             top[3] = True
@@ -307,9 +318,6 @@ def _new() -> bool:
 _CASE_WORD = re.compile(r"(?:case|esac|in)(?![A-Za-z0-9_./-])")
 
 
-_BEFORE_COMMAND = re.compile(r"(?:^|[(;&|\n{`]|(?<![\w./-])(?:do|then|else|elif|if|while|until|!))[ \t]*$")
-
-
 def _match_paren(s: str, i: int, case=True, seen=None) -> int:
     """s[i] == '(' -> index of its matching ')' (quote-aware), or len(s). Knows `$'...'` (where \\' is an escaped quote),
     backticks, and that the `)` of a case pattern (`case x in a) ...;; esac`) closes nothing. case=False: arithmetic, where `case`
@@ -364,7 +372,7 @@ def _match_paren(s: str, i: int, case=True, seen=None) -> int:
             m = _CASE_WORD.match(s, j)
             if m:
                 w = m.group(0)
-                if w == "case" and _BEFORE_COMMAND.search(s[max(0, j - 40):j]):    # `grep -c case in` is not a case statement
+                if w == "case" and _command_start(s, j):       # `grep -c case in` is not a case statement
                     cases, word = cases + 1, True
                 elif w == "in" and cases and word:
                     pattern, word = True, False
@@ -731,6 +739,7 @@ class Cmd:
         self.consumers = []               # when captured: the commands whose words hold that $(...) or <(...)
         self.piped_opaque = False         # the next pipe stage is code the parser did not expose: ( ... ), sh -c '...'
         self.heredocs = []                # bodies of the heredocs this command reads (<<EOF ... EOF)
+        self.own_writes = []              # redirections a wrapper of such a command makes itself
         self.of_loop = False              # one of the commands a loop variable in program position stands for (`do $J x; done`)
         self.xtrace = False               # runs in a shell started with -x (bash -xc '...'): every line is echoed
         self.pipefail = False             # runs in a shell started with -o pipefail (bash -o pipefail -c '...')
@@ -836,7 +845,7 @@ class _SeqValues(list):
     """The values of a `for` loop whose list was written with a brace sequence."""
 
 
-_MANY_MAX = 256                         # values of a loop variable that stands as the program: one command each; more: opaque
+_MANY_MAX = 64                          # values of a loop variable that stands as the program: one command each; more: opaque
 _LIST_BUDGET = 4096                     # words that long `for` lists may add to one command; past it the command is opaque
 _LIST = {"left": _LIST_BUDGET, "over": False}
 
@@ -858,10 +867,14 @@ def expand_words(word: str, vars_: dict, limit: int = 32) -> list:
                 continue
             size = len(variants) * len(vals)
             if size > limit and not isinstance(vals, _SeqValues) and _new():      # a long list written out: its last value counts too
-                if size > _LIST["left"]:
+                cost = size + 7 * len(variants) * sum(is_glob(v) for v in vals)       # a glob is compared with every protected path
+                if cost > _LIST["left"]:
                     _LIST["over"] = True
-                    continue
-                _LIST["left"] -= size
+                    vals = vals[:32 // len(variants)] + vals[-1:] if len(variants) <= 32 else []      # still judged: its ends
+                    if not vals:
+                        continue
+                else:
+                    _LIST["left"] -= cost
             elif size > limit:
                 continue
             variants = [v.replace(m.group(0), val) for v in variants for val in vals]
@@ -981,11 +994,13 @@ def unwrap(words, cwd, vars_, depth, writes=None):
             if len(many) > _MANY_MAX:
                 _LIST["over"] = True
             for val in many[:_MANY_MAX]:
-                a, c_cwd, w, inner = unwrap(val.split() + rest, cwd, {k: v for k, v in vars_.items() if v is not many}, depth + 1)
+                own = []
+                a, c_cwd, w, inner = unwrap(val.split() + rest, cwd, {k: v for k, v in vars_.items() if v is not many}, depth + 1, own)
                 nested.extend(inner)
                 if a:
                     nested.append(Cmd(a, val.split() + rest, c_cwd, [], wrappers + w))
                     nested[-1].of_loop = True
+                    nested[-1].own_writes = own
             return [], cwd, wrappers, nested
         w0 = os.path.basename(words[i])
         if w0 == "sudo":
@@ -1191,7 +1206,13 @@ def unwrap(words, cwd, vars_, depth, writes=None):
             if wants and j < len(words):
                 script = words[j]
             if script is not None:
-                nested = parse(script, cwd, dict(vars_), depth + 1)
+                texts = next((v for v in vars_.values() if isinstance(v, list) and len(v) > 1 and words[j:j + len(v)] == v), None)
+                if texts is None or not _new():
+                    nested = parse(script, cwd, dict(vars_), depth + 1)
+                else:                                     # `for p in ls rm; do bash -c "$p x"; done`: one text per value
+                    if len(texts) > _MANY_MAX:
+                        _LIST["over"] = True
+                    nested = [c for t in texts[:_MANY_MAX] for c in parse(t, cwd, dict(vars_), depth + 1)]
                 wrappers.append(w0 + " -c")
                 if xtrace:
                     wrappers.append("xtrace")             # `bash -xc '...'`: the body runs with xtrace on
@@ -1294,14 +1315,16 @@ def parse(command: str, cwd: str, vars_=None, depth=0, bodies=None):
         toks, subs = tokenize(strip_heredocs(command, bodies))
     else:
         toks, subs = tokenize(strip_heredocs(command))
-    if _ARITH["found"] > _ARITH_MAX and not _LEGACY["on"]:
-        return [Cmd(["__opaque__", "more substitutions inside arithmetic than the guard reads"], [], cwd, [], [])]
     out = []
+    if _ARITH["found"] > _ARITH_MAX and not _LEGACY["on"]:      # asked about, and what can be read is still judged
+        out.append(Cmd(["__opaque__", "more substitutions inside arithmetic than the guard reads"], [], cwd, [], []))
+        subs = subs[:_ARITH_MAX]
     seg_words, seg_redirs, seg_heredocs = [], [], []
     prev_cmd, pipe_pending = None, False
     dirstack = []                                  # the directories pushd left behind, for popd
     alts = []                                      # a loop with several programs: the commands beside prev_cmd whose output is piped on
     shells = []                                    # (cwd, variables) to go back to when a `( ... )` ends
+    in_case = [0, False]                           # open `case` statements; a pattern is expected (its parentheses are no subshell)
 
     def close(op):
         nonlocal seg_words, seg_redirs, seg_heredocs, cwd, prev_cmd, pipe_pending, alts
@@ -1319,6 +1342,8 @@ def parse(command: str, cwd: str, vars_=None, depth=0, bodies=None):
                 continue
             if unbrace(words[skip]) not in KEYWORDS:
                 break
+            if words[skip] == "esac" and in_case[0]:
+                in_case[0], in_case[1] = in_case[0] - 1, False
             if words[skip] == "time":
                 while skip + 1 < len(words) and words[skip + 1] in ("-p", "--") and _new():
                     skip += 1                           # `time -p cmd`, `time -- cmd`
@@ -1344,13 +1369,18 @@ def parse(command: str, cwd: str, vars_=None, depth=0, bodies=None):
                     vars_[words[1]] = _SeqValues(vals) if seq else vals             # the body's "$d" then stands for every value
             words = []
         if words and words[0] == "case":
+            in_case[0], in_case[1] = in_case[0] + 1, True
             words = []
         if words and all(ASSIGN_RE.match(w) for w in words):
             for w in words:
                 k, v = w.split("=", 1)
                 vars_[k] = expand(unbrace(v), vars_)
             words = []
-        words = [x for w in words for x in expand_words(w, vars_)]
+        lists = [(w, expand_words(w, vars_)) for w in words]
+        for w, got in lists:                           # `for p in ls rm; do /bin/$p -rf d; done`: unwrap() finds this list where the program
+            if len(got) > 1 and "$" in w and not _LEGACY["on"] and w.strip("${}") not in vars_:     # stands, like the values of a bare `$p`
+                vars_["*" + w] = got
+        words = [x for _, got in lists for x in got]
         redirs = [(o, expand(unbrace(t), vars_)) for o, t in redirs]
         lead = 0
         while lead < len(words) and ASSIGN_RE.match(words[lead]):
@@ -1409,12 +1439,14 @@ def parse(command: str, cwd: str, vars_=None, depth=0, bodies=None):
                 c.pipefail = c.pipefail or "pipefail" in wrappers
             out.extend(nested)
             loop = [c for c in nested if c.of_loop and c.piped_from is None and not c.redirs] if not argv else []
+            read_texts = set()
             for c in loop:                           # `for u in 'curl a' 'curl b'; do $u | bash; done`: each has the redirections and the pipe
-                c.redirs, c.heredocs = list(redirs), heredocs
+                c.redirs, c.heredocs = list(redirs) + c.own_writes, heredocs
                 c.piped_from = prev_cmd if pipe_pending else None
                 if c.name in ("bash", "sh", "zsh", "dash") and depth < 6 and not [a for a in c.args if not a.startswith("-")]:
                     fed = c.stdin_text()
-                    if fed:
+                    if fed and fed not in read_texts:
+                        read_texts.add(fed)
                         out.extend(parse(fed, c_cwd, dict(vars_), depth + 1))
             if argv and os.path.basename(argv[0]) in ("bash", "sh", "zsh", "dash") and depth < 6:
                 for op, t in redirs:                 # bash <<< "cmd": a here-string fed to a shell is code
@@ -1441,7 +1473,7 @@ def parse(command: str, cwd: str, vars_=None, depth=0, bodies=None):
             if loop:
                 if pipe_pending and prev_cmd is not None:
                     prev_cmd.piped_to, prev_cmd.piped_opaque = loop[-1], True
-                this, more = loop[-1], loop[:-1][:64]
+                this, more = loop[-1], loop[:-1]
         alts = more
         if this is None and pipe_pending and prev_cmd is not None:
             prev_cmd.piped_opaque = True              # its output goes into code that is not the next parsed stage
@@ -1465,7 +1497,11 @@ def parse(command: str, cwd: str, vars_=None, depth=0, bodies=None):
                 seg_redirs.append((val, target))
         else:
             close(val)
-            if val == "(":
+            if in_case[0] and val[:1] == ";" and val != ";":
+                in_case[1] = True                      # `;;` `;&` `;;&`: the next pattern
+            elif val in ("(", ")") and in_case[0] and in_case[1]:
+                in_case[1] = val == "("
+            elif val == "(":
                 shells.append((cwd, dict(vars_)))
             elif val == ")" and shells:
                 old_cwd, old_vars = shells.pop()
@@ -1892,14 +1928,15 @@ def evaluate(ctx: Ctx, rules=None, disabled=None, strict=None):
         seen = set()
         for cmds, legacy, *as_written in readings:        # the loop also reaches the entries it appends
             _LEGACY["on"] = legacy                   # rules call stdin_text() and tokenize() while they judge
+            over = []
             fed_cmds = list(cmds)                    # `xargs rm -rf <<< "$HOME/x"`, `xargs rm <<EOF`: the text is the operand
             for k, c in enumerate([] if as_written else cmds):   # list, so every rule sees the words as the arguments they become
                 if "xargs" in c.wrappers and c.argv:
                     try:
                         fed = (c.stdin_text() or "").split()
-                        if len(fed) > _LIST_BUDGET:
-                            fed, c.argv = [], ["__opaque__", "more words fed to xargs than the guard reads"]
-                            c.name = "__opaque__"
+                        if len(fed) + 7 * sum(map(is_glob, fed)) > _LIST_BUDGET:
+                            fed = fed[:200] + fed[-200:]           # its ends are judged, and the command is asked about
+                            over.append(Cmd(["__opaque__", "more words fed to xargs than the guard reads"], [], c.cwd, [], []))
                         if fed:
                             fed_cmds[k] = copy.copy(c)
                             fed_cmds[k].argv = list(c.argv) + [expand(w, {"HOME": HOME, "PWD": c.cwd}) for w in fed]
@@ -1909,6 +1946,7 @@ def evaluate(ctx: Ctx, rules=None, disabled=None, strict=None):
             if any(a is not b for a, b in zip(cmds, fed_cmds)):
                 readings.append((cmds, legacy, True))      # ...and as written: added words can turn a target into a source
                 cmds = fed_cmds
+            cmds = cmds + over
             for r in rules:
                 decision = overrides.get(r.id, r.decision)
                 if r.id in disabled or decision not in SEVERITY or "Bash" not in r.tools or r.id in seen:
