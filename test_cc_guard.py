@@ -1055,6 +1055,26 @@ class Parser115Constructs(unittest.TestCase):
             self.assertTrue(secs < 3.0, (s[:60], secs, [h.rule.id for h in hits]))     # 3 s: a loaded box; measured < 1 s
 
 
+class PrintSecrets115(unittest.TestCase):
+    def refused(self, cmd):
+        import rules as R
+        ctx = G.Ctx(tool="Bash", tool_input={"command": cmd}, cwd=H, fixtures=R.TEST_FIXTURES)
+        return "print-secrets" in [h.rule.id for h in G.evaluate(ctx, disabled=set())]
+
+    def test_only_a_redirected_stdout_hides_the_output(self):
+        self.assertEqual(G.parse("cat x 2>/dev/null", H)[0].redirs[0][0].fd, "2")
+        for cmd in ("cat ~/.ssh/id_ed25519 2>/dev/null", "cat .env 2>>/tmp/e"):
+            self.assertTrue(self.refused(cmd), cmd)
+        for cmd in ("cat ~/.ssh/id_ed25519 >/dev/null", "cat .env 1>/tmp/copy", "cat .env &>/dev/null"):
+            self.assertFalse(self.refused(cmd), cmd)
+
+    def test_long_pipes_are_read_in_time(self):
+        for cmd in ("cat .env" + " | cat" * 3000, "cat /proc/1/environ" + " | sort" * 3000):
+            start = time.process_time()
+            self.assertTrue(self.refused(cmd))
+            self.assertLess(time.process_time() - start, 5)
+
+
 class Packaging(unittest.TestCase):
     def test_the_rules_table_is_generated_from_the_rules(self):
         r = subprocess.run(PY + [os.path.join(HERE, "cc_guard.py"), "rules", "--md"], capture_output=True, text=True,

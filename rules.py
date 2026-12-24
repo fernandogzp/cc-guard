@@ -20,7 +20,7 @@ import fnmatch
 import os
 import re
 
-from cc_guard import HOME, path_of, relation, forms, realpath, _abspath, is_glob, glob_match, isdir, isfile, exists
+from cc_guard import HOME, parse, _take_opts, path_of, relation, forms, realpath, _abspath, is_glob, glob_match, isdir, isfile, exists
 
 RULES = []
 
@@ -1202,26 +1202,368 @@ def _names_only_cut(c):
 
 
 def _stdout_hidden(cmd):
-    if cmd.captured:
-        return True
-    if _names_only_cut(cmd.piped_to):
-        return True
-    if any(op in (">", ">>", ">|", "&>", "&>>") and t and not t.startswith("&") for op, t in cmd.redirs):
-        return True
-    nxt = cmd.piped_to
-    if nxt is not None:
+    while True:                                      # a loop, not recursion: a long pipe must not end the rule
+        if cmd.captured:
+            return True
+        if _names_only_cut(cmd.piped_to):
+            return True
+        if any(op in (">", ">>", ">|", "&>", "&>>") and getattr(op, "fd", None) in (None, "1") and t and not t.startswith("&")
+               and t not in ("/dev/stdout", "/dev/stderr", "/dev/tty") for op, t in cmd.redirs):
+            return True                              # `2>/dev/null` hides the errors, not the key
+        nxt = cmd.piped_to
+        if nxt is None:
+            return False
         if nxt.name in NON_REVEALING_SINKS:
             return True
         if nxt.name in GREPS:
             short, long_ = _flags(nxt)
             return bool({"c", "q"} & short or {"--count", "--quiet", "--silent"} & long_)
-        if nxt.name in ("head", "tail", "sort", "uniq", "cut") and nxt.piped_to is not None:
-            return _stdout_hidden(nxt)
+        if nxt.name not in ("head", "tail", "sort", "uniq", "cut") or nxt.piped_to is None:
+            return False
+        cmd = nxt
+
+
+# environment files and process environments
+_ENVIRON = re.compile(r"^/proc/(\d+|self|thread-self|\*|\$\{?\w+\}?|\$\$|\$\(\.\.\.\))(/task/[^/]+)?/environ$")
+_ENV_READERS = {"cat", "head", "tail", "less", "more", "bat", "batcat", "xxd", "od", "hexdump", "strings", "nl", "tac",
+                "base64", "sort", "uniq", "paste", "column", "fold", "diff", "vim", "vi", "view", "nano", "emacs", "sed", "awk",
+                "gawk", "cut", "jq", "yq"}
+_PASSES_ON = _ENV_READERS | GREPS | {"tee", "tr", "xargs", "rev", "iconv"}     # a later stage that hands its input on
+_SAFE_VARS = {"PATH", "HOME", "USER", "SHELL", "LANG", "PWD"}
+_PATTERN_LIMIT = 1000                         # a longer grep pattern is not read for an exemption (its regexes would crawl)
+_SAMPLE_ENV = re.compile(r"(^|[._-])(example|sample|template|dist)\.env$")
+_SECRET_NAME = re.compile(r"(?i)key|token|secret|pass|pwd$|credential|dsn|(database|redis|broker)_url|webhook|auth|salt|private|conn|"
+                          r"bearer|nvapi|ghp_|sk-")
+#: `^NAME=`, `^(export )?NAME=`, `^(A|B)=`, `^DB_(HOST|PORT)=` (ERE or BRE): the lines of keys spelled out in full
+_NAMED_LINES = re.compile(r"\^(?:\(export \)\?)?((?:[A-Za-z0-9_?]|\([A-Za-z0-9_?|]+\))+)=")
+
+
+#: a whole name that says it holds a setting, not a secret, with or without the anchor and "=": DB_HOST, EMAIL_BACKEND
+_SETTING_NAME = r"(?:[A-Z0-9]+_)+(?:HOSTS?|PORT|NAME|MODULE|BACKEND|ORIGINS|DOMAIN|MODE|ENABLED|LEVEL|FAMILY|MODEL|SETUP|PATH|DIR)"
+_SETTING_LINE = re.compile(r"\^?(?:%s|DEBUG|[A-Z0-9_]+_\((?:HOSTS?|PORT|NAME|USER)(?:\|(?:HOSTS?|PORT|NAME|USER))*\))=?" % _SETTING_NAME)
+#: `s/=.*/=…/`, `s/=(.*)/=<value>/`: the whole value is matched and nothing of it is put back
+_REPL = r"(?:(?!\\[%s]|&|\1).)*\1[gp]*"
+#: the value of EVERY `NAME=` line goes: `s/=.*/…/`, `s/^([^=]*)=.*/\1=…/`. In sed's basic syntax `+ ( )` are plain characters
+#: (`s/=.+/x/` without -E matches nothing and prints everything), so each syntax has its own form: {with -E: pattern}
+_MASK_ALL_SED = {True: re.compile(r"s(.)=\(?\.[*+]\)?\$?\1" + _REPL % "0-9" + r"|s(.)\^?\(\[\^=\][*+]\)=\.[*+]\$?\2" + (_REPL % "02-9").replace(r"\1", r"\2")),
+                 False: re.compile(r"s(.)=(?:\\\()?\.\*(?:\\\))?\$?\1" + _REPL % "0-9" + r"|s(.)\^?\\\(\[\^=\]\*\\\)=\.\*\$?\2" + (_REPL % "02-9").replace(r"\1", r"\2"))}
+
+
+
+def _grep_patterns(c):
+    given = [c.args[i + 1] for i, x in enumerate(c.args[:-1]) if x in ("-e", "--regexp")] + \
+        [x.split("=", 1)[1] for x in c.args if x.startswith("--regexp=")]
+    return given or _positionals(c, with_value=("-m", "-A", "-B", "-C", "-d", "-D", "-g", "--glob", "-t", "--type", "--exclude-dir",
+                                                "--include", "--exclude"))[:1]
+
+
+def _grep_adds_lines(c):
+    """-v prints every OTHER line; -A / -B / -C print the neighbours of a match."""
+    short, long_ = _flags(c)
+    return bool({"v", "A", "B", "C", "f"} & short or {"--invert-match", "--after-context", "--before-context", "--context",
+                                                       "--file"} & long_)
+
+
+def _greps_named_keys(c):
+    """grep '^DB_HOST=' / '^(DEBUG|ALLOWED_HOSTS)=': only the named keys print, and none of them is a secret's name."""
+    pats = _grep_patterns(c)
+    if not pats or _grep_adds_lines(c) or any(len(p) > _PATTERN_LIMIT for p in pats):
+        return False
+    for p in pats:
+        safe = re.fullmatch(r"\^\(?([A-Z|]+)\)?=?", p)                      # env | grep ^PATH
+        if safe and set(safe.group(1).split("|")) <= _SAFE_VARS:
+            continue
+        if _SETTING_LINE.fullmatch(p.replace("\\(", "(").replace("\\)", ")").replace("\\|", "|")) and not _SECRET_NAME.search(p):
+            continue
+        m = _NAMED_LINES.match(p.replace("\\(", "(").replace("\\)", ")").replace("\\|", "|").replace("\\?", "?"))
+        if not m or _SECRET_NAME.search(m.group(1)) or "|" in p[m.end():]:           # `^A=|.` prints everything
+            return False
+    return True
+
+
+def _env_file(word, cmd, ctx):
+    """"environ" or "env" when this word names a process environment or an environment file, else None."""
+    if not word or word.startswith("-"):
+        return None
+    p = path_of(word, cmd)
+    if _ENVIRON.match(p):
+        return "environ"
+    b = os.path.basename(p)
+    if b.endswith(NOT_SECRET_SUFFIXES) or _SAMPLE_ENV.search(b) or not _secret_name(p, ctx):
+        return None
+    if b.endswith(".env") or b == ".env" or b.startswith(".env.") or is_glob(b) and (b.startswith(".env") or b.rstrip("*").endswith(".env")):
+        return "env"
+    return None
+
+
+def _find_env_names(c, ctx):
+    a = c.args
+    return [a[i + 1] for i, x in enumerate(a[:-1]) if x in ("-name", "-iname", "-path", "-wholename")
+            and not (i and a[i - 1] in ("!", "-not")) and _env_file(a[i + 1], c, ctx)]
+
+
+def _with_argv(cmd, argv, wrappers):
+    c = copy.copy(cmd)
+    c.__dict__.pop("_printed", None)
+    c.argv, c.name, c.wrappers = argv, os.path.basename(argv[0]) if argv else "", wrappers
+    return c
+
+
+def _named_at_run_time(cmd, ctx):
+    """`find -name .env -exec cat {} ;` and `find -name .env | xargs grep K`: the commands with the files written in."""
+    out = []
+    if cmd.name == "find":
+        names, a = _find_env_names(cmd, ctx), cmd.args
+        for i, x in enumerate(a):
+            if x in ("-exec", "-execdir") and names:
+                end = next((j for j in range(i + 1, len(a)) if a[j] in (";", "+")), len(a))
+                for name in names[:4]:
+                    out.append(_with_argv(cmd, [name if w == "{}" else w for w in a[i + 1:end]], []))
+    elif "xargs" in cmd.wrappers:
+        p, names = cmd.piped_from, []
+        while p is not None and not names:
+            names = _find_env_names(p, ctx) if p.name == "find" else \
+                [w for w in p.args if _env_file(w, p, ctx)] if p.name in ("ls", "echo") else []
+            p = p.piped_from
+        if names:
+            out.append(_with_argv(cmd, list(cmd.argv) + names[:4], [w for w in cmd.wrappers if w != "xargs"]))
+    return out
+
+
+def _names_only_pattern(pat):
+    """A `grep -o` pattern whose matches are names: every branch ends at the "=" and nothing in it can cross one, or it is made of
+    literal words and capitals, or it is the usual "everything before the =" (`^[^=]*`, `^[A-Za-z_]+`)."""
+    if not pat or len(pat) > _PATTERN_LIMIT:
+        return False
+    if re.fullmatch(r"\^(?:\(?export \)?\??)?\\?\(?\[(?:\^=|(?:A-Z|a-z|0-9|_)+)\]\\?[*+]\\?\)?=?", pat):
+        return True
+    if re.fullmatch(r"\^(?:[A-Za-z0-9_()]|\[(?:A-Z|a-z|0-9|_)+\](?:[+*?]|\{\d+(?:,\d*)?\})?)+", pat):
+        return True                                  # `^VITE_[A-Z0-9_]+`: from the start of the line, and nothing in it matches "="
+    body = pat[1:-1] if pat.startswith("(") and pat.endswith("=)") and pat.count("(") == 1 else pat
+    if body.endswith("="):
+        top = re.sub(r"\\?\([^()]*\)", "G", body)
+        return all(b.endswith("=") for b in re.split(r"\\?\|", top)) and \
+            not re.search(r"(?<!\\)\.|\\[SWD]|\[\^", re.sub(r"\[\^=[^\]]*\]", "N", body))
+    upper = re.sub(r"\[(?:A-Z|_)+\]|\\b", "A", pat)
+    return not re.search(r"\[|(?<!\\)\.|\\[swSWd]|=", upper)
+
+
+def _only_env_files(cmd, secret):
+    """Every secret file this command names is a NAME=value file. Names-only and masked reads are judged by the "=": a
+    key, a token or a certificate has no such lines and prints whole."""
+    return all(w.endswith(".env") or os.path.basename(w).startswith(".env") for w in cmd.args
+               if not w.startswith("-") and secret(path_of(w, cmd)))
+
+
+def _in_secret_dir(cmd, ctx):
+    """One of the operands lies in a directory of secrets (built in or configured), whatever the file is called."""
+    return any(_under(path_of(w, cmd), s) for w in cmd.args if not w.startswith("-")
+               for s in BUILTIN_SECRET_PATHS + _secret_dirs(ctx))
+
+
+def _grep_shows_no_value(c):
+    short, long_ = _flags(c)
+    if {"c", "q", "l", "L"} & short or {"--count", "--quiet", "--silent", "--files-with-matches", "--files-without-match"} & long_:
+        return True
+    if "o" in short or "--only-matching" in long_:
+        pats = _positionals(c, with_value=("-m", "-A", "-B", "-C", "-d", "-D"))
+        return bool(pats) and not {"i", "e", "f"} & short and not {"--ignore-case", "--regexp", "--file"} & {x.split("=")[0] for x in long_} \
+            and _names_only_pattern(pats[0])
     return False
 
 
-NAMES_ONLY_PATTERN = re.compile(r"^\^[A-Za-z0-9_\[\]\-*+|()\\?]*=?\)?$")   # anchored, no value characters after the name
-MASK_SED = re.compile(r"^s(.).*[=:]\.[*+]\1")    # s/=.*/=<hidden>/, s/^(NAME)=.*/\1/p : the value is never kept
+#: `sed -n 's/^(export )?([A-Z_]*TOKEN[A-Z_]*)=.*/\2/p'`: with -n only the lines it matched print, without what follows the "="
+_MASK_MATCHED_SED = re.compile(r"s(.)\^(?:(?!\1|\\[SWD])[\w\s()?*+\[\]|\\-])*=\.\*\$?\1(?:(?!&|\1).)*\1g?pg?")
+
+
+def _sanitises(c):
+    """The stage keeps names or counts and drops every value."""
+    n, a = c.name, c.args
+    if n in NON_REVEALING_SINKS:
+        return True
+    if n in GREPS:
+        return _grep_shows_no_value(c) or _greps_named_keys(c)
+    if n == "cut":
+        return _names_only_cut(c)
+    if n == "sed":
+        # one script that takes the value off EVERY `NAME=` line: `s/TOKEN=.*/…/` hides one key and prints the others
+        script = next((x for x in a if not x.startswith("-")), "")
+        opts = [x for x in a if x.startswith("-")]
+        extended = any("E" in x or "r" in x for x in opts)
+        return all(re.fullmatch(r"-[Ernu]+", x) for x in opts) and len(script) <= _PATTERN_LIMIT and bool(
+            _MASK_ALL_SED[extended].fullmatch(script) or any("n" in x for x in opts) and _MASK_MATCHED_SED.fullmatch(script)
+            and "|" not in re.sub(r"\([^()]*\)", "", script[2:]))        # `^API_KEY|TOKEN=.*`: the first branch keeps the value
+    if n in ("awk", "gawk"):
+        sep = "-F=" in a or any(a[i] == "-F" and a[i + 1] == "=" for i in range(len(a) - 1))
+        # one block that prints the name, behind any condition: '!/^#/{print $1}'
+        return sep and any(len(x) <= _PATTERN_LIMIT and re.fullmatch(r"[^{};]*\{\s*print\s+\$1\s*;?\s*\}\s*", x) for x in a)
+    return False
+
+
+def _env_operands(c):
+    """The files a reader prints: not the sed / awk / jq program, not the grep pattern."""
+    n, a = c.name, c.args
+    if n == "sed":
+        if any(x.startswith("--in-place") or (x.startswith("-") and not x.startswith("--") and "i" in x) for x in a):
+            return []
+        ops = _positionals(c, with_value=("-e", "-f", "--expression", "--file"))
+        return ops if any(x in ("-e", "-f") or x.startswith(("--expression", "--file")) for x in a) else ops[1:]
+    if n in ("awk", "gawk"):
+        ops = _positionals(c, with_value=("-F", "-v", "-f"))
+        return ops if "-f" in a else ops[1:]
+    if n in ("jq", "yq"):
+        ops, skip = [], 0
+        for x in a:
+            if skip:
+                skip -= 1
+            elif x in ("--arg", "--argjson", "--slurpfile", "--rawfile"):
+                skip = 2
+            elif not x.startswith("-"):
+                ops.append(x)
+        return ops[1:]
+    if n in GREPS:
+        short, long_ = _flags(c)
+        ops = _positionals(c, with_value=("-e", "-f", "-m", "-A", "-B", "-C", "-g", "--glob", "-t", "--type", "--exclude-dir",
+                                          "--include", "--exclude", "-d", "-D", "--regexp", "--file"))
+        given = {"e", "f"} & short or any(x.startswith(("--regexp", "--file")) for x in a)
+        return ops if given else ops[1:]
+    return [x for x in a if not x.startswith("-")]
+
+
+def _keeps_lines(c):
+    """The stage hands its lines on whole, so a later mask still finds the "NAME=" in them."""
+    if c.name in ("cat", "head", "tail", "sort", "uniq", "tac", "tee", "diff", "", "env", "printenv", "export", "declare", "typeset", "set", "ssh"):
+        return True
+    return c.name in GREPS and not ("o" in _flags(c)[0] or "--only-matching" in _flags(c)[1])
+
+
+def _printed(c):
+    """Does the pipe that starts at `c` end with its text printed? Remembered per stage: linear."""
+    path, result, whole = [], None, True
+    while result is None:
+        known = c.__dict__.setdefault("_printed", {})
+        if whole in known:
+            result = known[whole]
+            break
+        path.append((c, whole))
+        clean = _sanitises(c) if whole else c.name in NON_REVEALING_SINKS or c.name in GREPS and bool({"c", "q"} & _flags(c)[0])
+        if clean:
+            result = False
+            break
+        for op, t in c.redirs:
+            # `2>/dev/null` and `2>err.log` move only the errors
+            if op in (">", ">>", ">|", "&>", "&>>") and getattr(op, "fd", None) in (None, "1") and t and not t.startswith("&") \
+                    and t not in ("/dev/stdout", "/dev/stderr", "/dev/tty"):
+                result = False
+                break
+        if result is None:
+            nxt = c.piped_to
+            whole = whole and _keeps_lines(c)
+            if nxt is None:
+                result = True
+            elif nxt.name and nxt.name not in _PASSES_ON and not (nxt.name in ("echo", "printf") and "xargs" in nxt.wrappers) \
+                    and not _sanitises(nxt):
+                result = False                 # handed to a program that consumes it (ssh, docker login, curl, a loader)
+            else:
+                c = nxt
+    for x, w in path:
+        x.__dict__.setdefault("_printed", {})[w] = result
+    return result
+
+
+def _reaches_output(c, command, found=""):
+    """Does what `c` prints end up in the transcript?"""
+    if not _printed(c):
+        return False
+    if not c.captured:
+        return True
+    # `echo "$(cat .env)"`: the substitution is printed again. The text must show this file inside an echo's own $(...)
+    printers = [u for u in c.consumers if u.name in ("echo", "printf") and not u.captured]
+    name = os.path.basename(found)
+    return bool(name and any(_printed(u) for u in printers[:4])
+                and re.search(r"\b(?:echo|printf)\b[^;&|\n]{0,200}(?:\$\(|`)[^)`\n]{0,200}?" + re.escape(name), command))
+
+
+def _env_leak(cmd, command, ctx):
+    """A detail string when this command shows the values of an environment file or of a process environment. (The bare
+    `env` / `printenv` of this session is rule print-secret-env.)"""
+    for other in _named_at_run_time(cmd, ctx):
+        hit = _env_leak(other, command, ctx)
+        if hit:
+            return hit
+    n, a = cmd.name, cmd.args
+    kind, found = None, None
+    words = []
+    if n in _ENV_READERS or n in GREPS:
+        words = _env_operands(cmd)
+    if n == "diff" and ("q" in _flags(cmd)[0] or "--brief" in a):
+        return None
+    if n in _PASSES_ON or (not n and ("xargs" in cmd.wrappers or cmd.captured)):   # `tr ... < /proc/1/environ`, `$(< .env)`
+        words = words + [t for op, t in cmd.redirs if op == "<"]
+    for w in words:
+        kind = _env_file(w, cmd, ctx)
+        if kind:
+            found = w
+            break
+    if not kind or n in GREPS and (_grep_shows_no_value(cmd) or _greps_named_keys(cmd)):
+        return None
+    return f"{found} holds secrets" if _reaches_output(cmd, command, found) else None
+
+
+_SSH_VALUE = tuple("-" + c for c in "BbcDEeFIiJLlmOopPQRSWw")
+_REMOTE_HOME = "/remote-home"                 # a stand-in cwd for the other machine
+_SHELLS = ("bash", "sh", "dash", "zsh")
+def _ssh_split(cmd):
+    """`ssh [opts] host [opts] cmd...` -> (host without user, remote command text) or (None, "")."""
+    a = cmd.args
+    i = _take_opts(a, 0, with_value=_SSH_VALUE)
+    if i >= len(a):
+        return None, ""
+    host = re.sub(r"^ssh://", "", a[i]).rsplit("@", 1)[-1]
+    j = _take_opts(a, i + 1, with_value=_SSH_VALUE)
+    return host, " ".join(a[j:])
+
+
+def _shell_input(c):
+    """`bash [options] [script]` -> (script file or None, runs nothing: -n). No script means it reads its stdin."""
+    a, i, from_stdin, noexec = c.args, 0, False, False
+    while i < len(a):
+        x = a[i]
+        if x == "--":
+            i += 1
+            break
+        if x in ("-o", "-O", "+o", "+O", "--rcfile", "--init-file"):
+            i += 2
+        elif x.startswith("--"):
+            i += 1
+            noexec = noexec or x in ("--version", "--help")
+        elif x[:1] in "-+" and len(x) > 1:
+            from_stdin = from_stdin or x[0] == "-" and "s" in x
+            noexec = noexec or x[0] == "-" and "n" in x
+            i += 2 if x[-1] in "oO" else 1                   # -euo pipefail
+        else:
+            break
+    script = a[i] if i < len(a) and not from_stdin and a[i] not in ("-", "/dev/stdin") else None
+    return script, noexec
+
+
+#: `[[ 5 > 3 ]]` and `(( a > b ))` compare; nothing is redirected
+_COMPARISON = re.compile(r"\[\[\s(?:(?!\]\]|\$\()[^\n]){0,200}?\s\]\]|(?<![\w$(])\(\((?:(?!\)\)|\$\()[^\n]){0,200}?\)\)")
+_SUDO_SHELL = re.compile(r"^\s*sudo\b[^;&|\n]*\s(?:-[A-Za-z]*[is]\b|--login\b|--shell\b)")
+
+
+def _remote_cmds(text, stdin=""):
+    """The simple commands of a remote command line; a shell with no script (or no command at all) runs what ssh feeds it."""
+    def read(t):
+        t = _COMPARISON.sub("true", t)
+        return parse(t, _REMOTE_HOME, {"HOME": _REMOTE_HOME, "PWD": _REMOTE_HOME})
+    cmds = read(text) if text.strip() else []
+    fed_to_shell = not text.strip() or not cmds and _SUDO_SHELL.match(text) or any(
+        c.name in _SHELLS and c.piped_from is None and not c.heredocs and _shell_input(c)[0] is None
+        or c.name == "su" and "-c" not in c.args for c in cmds)
+    if fed_to_shell and stdin.strip():
+        cmds += read(stdin)
+    return cmds
 
 
 @rule("print-secrets", "deny",
@@ -1230,12 +1572,14 @@ MASK_SED = re.compile(r"^s(.).*[=:]\.[*+]\1")    # s/=.*/=<hidden>/, s/^(NAME)=.
       "To check that a key exists: grep -c NAME file; key names only: cut -d= -f1 file; one value you know is not "
       "a secret: ( set -a; . ./file; echo \"$DB_HOST\" )",
       "standing rule on the author's machine: never print secrets",
-      block=["docker exec app cat /app/.env", "kubectl exec pod -- sh -c 'cat /app/.env'", "docker compose exec -T web grep KEY /srv/prod.env", "docker exec app cat /root/.ssh/id_rsa", "grep -o 'sk-[a-z0-9]*' .env", "grep -E '^DB_(NAME|HOST)' .env", 'cat .env', 'cat ~/proj/.env.production', 'head -5 prod.env', 'cat ~/.aws/credentials', 'grep -rn BEGIN ~/.ssh', 'grep -r oauth_token ~/.config/gh', 'cat ~/.kube/config', "cat ~/.config/myapp/secrets/token.env", "head -3 ~/.config/myapp/secrets/provider.env",
+      block=['cat ~/.ssh/id_ed25519 2>/dev/null', 'cat .env 2>/tmp/err.log', 'cat ~/.ssh/id_ed25519 > /dev/stdout', "cat .env | sed 's/TOKEN=.*/TOKEN=***/'", "cat ~/.ssh/id_ed25519 | sed 's/=.*/=x/'", "cat .env | sed 's/=.+/=***/'", "cat .env | sed 's/=.*/&/'", "sed 's/=.*/=x/' ~/.ssh/id_ed25519", 'cat ~/.ssh/id_ed25519 | cut -d= -f1', "grep -ho '^[^=]*' ~/.config/myapp/secrets/*", "grep -o '.*=' ~/.config/myapp/secrets/token.env", "grep -oiE '[A-Z_]+' .env", "grep -o -e '^[A-Z_]*' -e '.*' .env", "sed -nE 's/^API_KEY|TOKEN=.*/x/p' .env", 'sudo cat /proc/1/environ', "tr '\\0' '\\n' < /proc/1234/environ", "cat /proc/$PID/environ | tr '\\0' '\\n' | grep TOKEN", 'find /srv -name .env | xargs grep KEY', "find . -name '*.env' -exec cat {} \\;", 'cat .env | xargs echo', 'echo "$(cat .env)"', "ssh host 'cat /srv/app/.env'", "ssh host 'sudo -i' <<'EOF'\ncat /etc/app/web.env\nEOF", 
+             "docker exec app cat /app/.env", "kubectl exec pod -- sh -c 'cat /app/.env'", "docker compose exec -T web grep KEY /srv/prod.env", "docker exec app cat /root/.ssh/id_rsa", "grep -o 'sk-[a-z0-9]*' .env", "grep -E '^DB_(NAME|HOST)' .env", 'cat .env', 'cat ~/proj/.env.production', 'head -5 prod.env', 'cat ~/.aws/credentials', 'grep -rn BEGIN ~/.ssh', 'grep -r oauth_token ~/.config/gh', 'cat ~/.kube/config', "cat ~/.config/myapp/secrets/token.env", "head -3 ~/.config/myapp/secrets/provider.env",
              "grep KEY ~/.config/myapp/secrets/embed-key.env", "grep -rn PROVIDER ~/.config/myapp/", "cat ~/.ssh/id_ed25519",
              "jq . ~/.claude/.credentials.json", "rg PROVIDER ~/.config/myapp", "sed -n 1p ~/.config/myapp/secrets/x.env",
              "cut -d= -f2 ~/.config/myapp/secrets/token.env", "cd ~/.config/myapp/secrets && grep -i token *",
              "grep -E '^[A-Z_]*API[A-Z_]*=' ~/.config/myapp/secrets/w.env", "cat ~/.netrc"],
-      allow=['docker exec app cat /app/.env.example', "kubectl exec pod -- sh -c 'cat /app/.env.sample'", 'docker exec app cat ~/.aws/credentials', 'docker exec app ls /app/.env', "grep -o '^[A-Z_]*' .env", "grep -oE '^(DB_NAME|DB_USER)=' .env", 'cat .env.example', 'cut -d= -f1 .env', 'grep -c DATABASE_URL .env', 'cat ~/.aws/config', 'grep -rn TODO ~/proj', "ls -l ~/.config/myapp/secrets", "grep -c APP_TOKEN ~/.config/myapp/secrets/token.env",
+      allow=['cat ~/.ssh/id_ed25519 > /tmp/k 2>/dev/null', 'ssh-keygen -yf ~/.ssh/id_ed25519 2>/dev/null', 'grep -c TOKEN ~/.config/myapp/secrets/token.env 2>/dev/null', 'find . -name .env | xargs grep -c KEY', 'find . -name .env -exec sha256sum {} \\;', 'x=$(cat .env); echo "$(date)"', 'echo "$(grep -c K .env)"', "export $(grep -v '^#' .env | xargs)", "ssh host 'cut -d= -f1 /etc/app/web.env'", 
+             'docker exec app cat /app/.env.example', "kubectl exec pod -- sh -c 'cat /app/.env.sample'", 'docker exec app cat ~/.aws/credentials', 'docker exec app ls /app/.env', "grep -o '^[A-Z_]*' .env", "grep -oE '^(DB_NAME|DB_USER)=' .env", 'cat .env.example', 'cut -d= -f1 .env', 'grep -c DATABASE_URL .env', 'cat ~/.aws/config', 'grep -rn TODO ~/proj', "ls -l ~/.config/myapp/secrets", "grep -c APP_TOKEN ~/.config/myapp/secrets/token.env",
              "grep -rln PROVIDER ~/.config/myapp/", "cat ~/.ssh/id_ed25519.pub",
              "source ~/.config/myapp/secrets/x.env && curl -s localhost",
              "grep -rn --exclude-dir=secrets PROVIDER ~/.config/myapp/", "stat ~/.config/myapp/secrets/token.env",
@@ -1249,19 +1593,31 @@ MASK_SED = re.compile(r"^s(.).*[=:]\.[*+]\1")    # s/=.*/=<hidden>/, s/^(NAME)=.
              "grep -E '^[A-Z_]*API[A-Z_]*=' ~/.config/myapp/secrets/w.env | cut -d= -f1"])
 def print_secrets(cmd, ctx):
     n = cmd.name
-    if _stdout_hidden(cmd):
-        return False
+    command = ctx.tool_input.get("command") or ""
+    env_hit = _env_leak(cmd, command, ctx)
+    if env_hit:
+        return env_hit
+    if n == "ssh" and not cmd.captured:               # what a remote command prints lands in this transcript too
+        _, text = _ssh_split(cmd)
+        for c in _remote_cmds(text, cmd.stdin_text()):
+            hit = _env_leak(c, text, ctx)
+            if hit and _reaches_output(cmd, command):
+                return f"over ssh: {hit}"
     # Inside a container (docker/kubectl exec) the host's secret directories mean nothing, but a file NAMED like a secret
     # (.env, *.env, id_rsa, minus .example/.sample...) is one wherever it is.
     secret = (lambda p: _secret_name(p, ctx)) if cmd.remote else (lambda p: _secret_path(p, ctx))
-    if n == "sed" and any(MASK_SED.match(a) for a in cmd.args if not a.startswith("-")):
+    if _stdout_hidden(cmd) and (cmd.captured or not _names_only_cut(cmd.piped_to) or _only_env_files(cmd, secret)):
+        return False
+    if n == "sed" and _sanitises(cmd) and _only_env_files(cmd, secret):    # a mask further down the pipe is not enough
         return False
     if n in GREPS and any((a.startswith("-") and not a.startswith("--") and "o" in a) or a == "--only-matching"
                           for a in cmd.args):
         pats = [a for a in _positionals(cmd, with_value=("-m", "-A", "-B", "-C", "-d", "-D")) if not exists(path_of(a, cmd))]
-        if pats and (pats[0].endswith("=") or pats[0].endswith("=)") or NAMES_ONLY_PATTERN.match(pats[0])):
-            return False                             # grep -oE '^[A-Z_]+=' / grep -o '^[A-Z_]*' print key names only
-    if n == "cut" and _names_only_cut(cmd):
+        # key names only: grep -oE '^[A-Z_]+=' anywhere; without the "=" only for an env file outside the secret directories
+        if pats and _names_only_pattern(pats[0]) and _only_env_files(cmd, secret) \
+                and (pats[0].rstrip(")").endswith("=") or cmd.remote or not _in_secret_dir(cmd, ctx)):
+            return False
+    if n == "cut" and _names_only_cut(cmd) and _only_env_files(cmd, secret):
         return False
     if n in READERS:
         if n == "sed" and any(a.startswith("-i") or a == "--in-place" for a in cmd.args):
@@ -3169,10 +3525,12 @@ PRINTS_STDIN = {"sort", "cat", "head", "tail", "less", "more", "tee", "uniq", "c
       "check without printing: `[ -n \"$NAME\" ] && echo set`, `echo ${#NAME}` (length), `env | cut -d= -f1` (names "
       "only); pass the value straight to the program that needs it",
       "the author's standing rule (never print secrets), applied to the environment",
-      block=["env | grep 'TOKEN\\|SECRET'", 'env | grep -i -e token -e key', 'env | grep -v PATH', 'env | grep TOKEN=', 'echo $GITHUB_TOKEN | cat', "echo $GITHUB_TOKEN", 'echo "key: ${OPENAI_API_KEY}"', "printenv AWS_SECRET_ACCESS_KEY",
+      block=['set', 'export -p', 'declare -x', 
+             "env | grep 'TOKEN\\|SECRET'", 'env | grep -i -e token -e key', 'env | grep -v PATH', 'env | grep TOKEN=', 'echo $GITHUB_TOKEN | cat', "echo $GITHUB_TOKEN", 'echo "key: ${OPENAI_API_KEY}"', "printenv AWS_SECRET_ACCESS_KEY",
              "printf '%s\\n' \"$DB_PASSWORD\"", "env", "printenv | sort", "env | grep -i token", "env | head -50",
              "sudo -E env", "printenv GITHUB_TOKEN | cat"],
-      allow=['docker exec app env', 'kubectl exec pod -- printenv', 'echo $MAX_TOKENS', 'printenv CLAUDE_CODE_MAX_OUTPUT_TOKENS', 'echo $TOKEN_URL', 'echo $PASSWORD_RESET_URL', 'printenv GITHUB_TOKEN | docker login ghcr.io -u me --password-stdin', 'env | grep -i token | cut -d= -f1', "printenv | grep -i key | awk -F= '{print $1}'", 'env | grep -v TOKEN', "echo ${#GITHUB_TOKEN}", '[ -n "$GITHUB_TOKEN" ] && echo set', 'echo "$GITHUB_TOKEN" | gh auth login --with-token',
+      allow=['set -euo pipefail', 'export PATH=$PATH:/x', 'declare -A m', 
+             'docker exec app env', 'kubectl exec pod -- printenv', 'echo $MAX_TOKENS', 'printenv CLAUDE_CODE_MAX_OUTPUT_TOKENS', 'echo $TOKEN_URL', 'echo $PASSWORD_RESET_URL', 'printenv GITHUB_TOKEN | docker login ghcr.io -u me --password-stdin', 'env | grep -i token | cut -d= -f1', "printenv | grep -i key | awk -F= '{print $1}'", 'env | grep -v TOKEN', "echo ${#GITHUB_TOKEN}", '[ -n "$GITHUB_TOKEN" ] && echo set', 'echo "$GITHUB_TOKEN" | gh auth login --with-token',
              'echo "TOKEN=$GITHUB_TOKEN" >> .env.local', 'curl -H "Authorization: Bearer $GITHUB_TOKEN" https://api.github.com/user',
              "env | cut -d= -f1", "env | grep -i path", "echo $HOME", "echo $TOKENIZERS_PARALLELISM", "env FOO=1 ls",
              "echo $AWS_ACCESS_KEY_ID", "printenv PATH", "env | grep -c TOKEN", "env > /dev/null", "X=$(printenv GITHUB_TOKEN)"])
@@ -3180,6 +3538,8 @@ def print_secret_env(cmd, ctx):
     n, args = cmd.name, cmd.args
     if _stdout_hidden(cmd):
         return False
+    if n == "set" and not args or n in ("export", "declare", "typeset") and args and all(re.fullmatch(r"-[xp]+", a) for a in args):
+        n, args = "env", []                           # the same listing, in the shell's own words
     nxt = cmd.piped_to
     consumed = nxt is not None and nxt.name not in PRINTS_STDIN and nxt.name not in GREPS
     if n in ("echo", "printf"):
