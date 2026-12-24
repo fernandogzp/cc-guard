@@ -26,10 +26,35 @@
 - Tokenizing 100,000 backticks and skipping a run of 100,000 `{ ` take under a second (the hook has a 20 second timeout
   and fails open). In 1.1.4 the time grew with the square of the run: 50,000 backticks took 5.7 seconds and 50,000 `{ `
   took 5.0, because the word being built was copied once per substitution and the keyword list was sliced once per brace.
-- A loop variable with several values is not split in program position, and an `IFS` set in the command is honoured.
-  `for J in 'echo x' 'touch ~/.config/cc-guard/off'; do $J; done` and
-  `IFS=,; J="touch,$HOME/.config/cc-guard/off"; $J` passed: the first value was taken as the whole command, and the
-  `touch` was never judged.
+- A loop variable with several values in program position is one command per value, and an `IFS` set in the command is
+  honoured. `for J in 'echo x' 'touch ~/.config/cc-guard/off'; do $J; done` and `IFS=,; J="touch,$HOME/.config/cc-guard/off"; $J`
+  passed. `for p in ls rm; do $p -rf ~/.ssh; done` was judged as `ls` alone.
+- A quote opened inside backticks no longer hides what follows: an apostrophe in there hid a heredoc and the `rm` after
+  it. A `<<` that the guard reads as quoted text is now also judged as a heredoc, and a refusal from either reading stands.
+- A few thousand open substitutions no longer take many seconds: the quote state was copied on every line. Past 200 open
+  at once the command is asked about.
+- Substitutions inside arithmetic are judged (`: $(( $(rm -rf ~/.ssh) 0 ))`), and `$((cmd); cmd)` is read as the command
+  substitution it is.
+- Brace sequences (`{1..3}`, `{a..c}`) expand, within a budget; past it the command is asked about.
+- `coproc`, `time -p`, `time -o FILE`, `exec -a NAME`, `popd`, `CDPATH`, `env` option clusters and `env -S` are read as
+  bash and env read them. A variable that holds several words is split for `rm`, `mv`, `cp`, `kill` and a few others.
+  What `realpath` and `readlink -f` print reaches `xargs`, and words fed to `xargs` on the command line count as its
+  arguments for every rule. `docker compose -f FILE exec` is an exec. Where a command uses
+  one of these readings, the older reading is judged as well and a refusal from either stands.
+- `print-secrets`: `2>/dev/null` and `2>file` move only the errors. `cat ~/.ssh/id_ed25519 2>/dev/null` passed, in 1.1.4
+  too.
+- `print-secrets` follows environment files and `/proc/*/environ` through pipes, `find -exec`, `xargs`,
+  `echo "$(cat .env)"` and the command line of `ssh`.
+- `print-secrets`: a `sed` mask or a names-only read is accepted only for `NAME=value` files and only when every value
+  goes. `cat ~/.ssh/id_ed25519 | cut -d= -f1` and `sed 's/TOKEN=.*/x/' .env` passed.
+- `print-secret-env` treats a bare `set`, `export -p` and `declare -x` like `env`.
+- A very long pipe no longer ends `print-secrets` or `print-secret-env` with a recursion error, which skipped the rule.
+- `guard-switch`: a name the command defines as a function or alias is not trusted as the reader of that name.
+
+### Changed
+
+- `guard-switch` asks less on an ordinary command line: `du` is a reader, a `**` inside quoted note text that `sed` or
+  `printf` writes to a `.md` file is text, and a `sed` address range may end in `+N` or `~N`.
 - `guard-switch`: a `find` is a reader only when every word is literal and every primary is a known test or stdout
   printer. An action hidden in a word bash expands later passed: `find ... $(echo -fprintf) ...`,
   `find ... "${X:--delete}"`, `find ... $A`. A `find` with a `$` or a backtick in a word, or an unknown primary, is judged
