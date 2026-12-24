@@ -786,9 +786,9 @@ class Parser115(unittest.TestCase):
         self.assertEqual(self.cmds("echo $\"x y\" z")[0].args, ["x y", "z"])
         self.assertEqual(self.cmds("echo $HOME $")[0].args, [H, "$"])
 
-    def test_a_multi_value_loop_variable_in_program_position_is_not_split(self):
+    def test_a_multi_value_loop_variable_in_program_position_is_one_command_per_value(self):
         c = self.cmds("for J in 'echo x' 'touch /tmp/f'; do $J; done")
-        self.assertEqual([x.argv for x in c], [["echo x", "touch /tmp/f"]])    # one unknown program, never the guessed `echo`
+        self.assertEqual([x.argv for x in c], [["echo", "x"], ["touch", "/tmp/f"]])
         self.assertEqual(self.cmds('for c in "nice -n 5 ls"; do $c /tmp; done')[0].argv, ["ls", "/tmp"])
         self.assertEqual(self.cmds('J="firejail --quiet ls"; $J /tmp')[0].argv, ["ls", "/tmp"])
 
@@ -867,6 +867,31 @@ class Parser115(unittest.TestCase):
                   "bash -o pipefail -c 'pytest | tail -1 && git commit -m x'",
                   "pytest | tail -1; [ ${PIPESTATUS[0]} -eq 0 ] && git commit -m x", "pytest | tail -1"):
             self.assertFalse(hit(s), s)
+
+
+class Review115(unittest.TestCase):
+    """Three gaps a review found: each command here passed, or took many seconds, before the fix."""
+
+    def refused(self, cmd):
+        import rules as R
+        ctx = G.Ctx(tool="Bash", tool_input={"command": cmd}, cwd=H, fixtures=R.TEST_FIXTURES)
+        return "protected-delete" in [h.rule.id for h in G.evaluate(ctx, disabled=set())]
+
+    def test_every_value_of_a_for_list_is_judged_in_program_position(self):
+        self.assertTrue(self.refused("for p in ls rm; do $p -rf ~/.ssh; done"))
+        self.assertTrue(self.refused(f"for J in 'echo x' 'rm -rf {H}/.ssh'; do $J; done"))
+        self.assertFalse(self.refused("for p in ls stat; do $p ~/.ssh; done"))
+
+    def test_an_apostrophe_inside_backticks_hides_nothing(self):
+        for cmd in ("x=`echo '`\ncat <<EOF\n'\nEOF\nrm -rf ~/.ssh", "x=`echo '`; cat <<EOF\nit's\nEOF\nrm -rf ~/.ssh",
+                    "echo `echo '`\necho 'a << b'\nrm -rf ~/.ssh"):
+            self.assertTrue(self.refused(cmd), cmd)
+
+    def test_open_substitutions_are_not_quadratic(self):
+        start = time.process_time()
+        with self.assertRaises(ValueError):                  # past the depth cap: evaluate() answers "ask"
+            G.strip_heredocs('"$(\n' * 20000)
+        self.assertLess(time.process_time() - start, 5)
 
 
 class Packaging(unittest.TestCase):

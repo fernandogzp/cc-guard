@@ -130,17 +130,29 @@ _MARK_TAIL = re.compile(HEREDOC_MARK + r"\d*")
 _MARK_END = re.compile(HEREDOC_MARK + r"(\d+)$")
 
 
+_MASK = {"skipped": 0, "off": False}    # heredoc starts the quote mask skipped in this parse; "off": read them all as heredocs
+_MASK_DEPTH = 200
+
+
 def _unquoted_mask(line: str, state):
-    """Which characters of `line` are shell syntax and not inside a quoted word. `state` = (quote, stack) carried over
-    from the previous line (a quote may span lines); -> (mask, state). `quote` is None, "'", "$'" or '"'; `stack` holds, for
-    each open `$(`, the quote state outside it and its paren depth (inside `$(` quoting starts afresh: a heredoc
-    there is real)."""
+    """Which characters of `line` are shell syntax and not inside a quoted word. `state` = [quote, stack] carried over from the
+    previous line and changed IN PLACE (a quote or a `$(` may span lines; copying the stack per line was quadratic). `quote` is
+    None, "'", "$'" or '"'. `stack` holds one entry per open `$(` or backtick: [quote outside it, paren depth or "`", open
+    `case` count, a case pattern is expected]. Inside `$(` quoting starts afresh (a heredoc there is real); a `)` that closes a
+    case pattern (`case x in a)`) does not close the substitution. -> mask. Past _MASK_DEPTH open substitutions: ValueError
+    (the caller answers "ask": nobody writes that by hand)."""
     quote, stack = state
-    stack = [list(x) for x in stack]
     mask = bytearray(len(line))
     i, n = 0, len(line)
     while i < n:
         c = line[i]
+        if stack and stack[-1][1] == "`":               # inside backticks bash looks only for the closing backtick: a quote
+            if c == "\\":                               # opened in there does not hide it (`x=\`echo '\`` ends at the 2nd one)
+                i += 1
+            elif c == "`":
+                quote = stack.pop()[0]
+            i += 1
+            continue
         if quote == "'":
             if c == "'":
                 quote = None
@@ -155,9 +167,12 @@ def _unquoted_mask(line: str, state):
             elif c == '"':
                 quote = None
             elif c == "$" and line.startswith("$(", i) and not line.startswith("$((", i):
-                stack.append([quote, 1])
+                stack.append([quote, 1, 0, False])
                 quote = None
                 i += 1
+            elif c == "`":
+                stack.append([quote, "`", 0, False])
+                quote = None
         elif c == "\\":
             mask[i] = 1
             i += 1
@@ -166,18 +181,50 @@ def _unquoted_mask(line: str, state):
             i += 1
         elif c == "'" or c == '"':
             quote = c
-        elif c == "#" and (i == 0 or line[i - 1] in " \t;&|()"):
-            break                                       # a comment: its quotes are text
+        elif c == "`":                                  # a backtick substitution opens (its end is handled at the top)
+            stack.append([quote, "`", 0, False])
+            quote = None
+        elif c == "#" and (i == 0 or line[i - 1] in " \t;&|"):
+            break                                       # a comment: its quotes are text (`x)#y` is a word, not a comment)
         else:
             mask[i] = 1
-            if stack and c == "(":
-                stack[-1][1] += 1
-            elif stack and c == ")":
-                stack[-1][1] -= 1
-                if stack[-1][1] == 0:
-                    quote = stack.pop()[0]
+            if stack and stack[-1][1] != "`":
+                top = stack[-1]
+                if c == "$" and line.startswith("$(", i) and not line.startswith("$((", i):
+                    stack.append([None, 1, 0, False])
+                    i += 1
+                elif c == "(":
+                    top[1] += 1
+                elif c == ")":
+                    if top[2] and top[3]:
+                        top[3] = False                  # the `)` of a case pattern
+                    else:
+                        top[1] -= 1
+                        if top[1] == 0:
+                            quote = stack.pop()[0]
+                elif c == ";" and line.startswith(";;", i) and top[2]:
+                    top[3] = True
+                    i += 1
+                elif c in "cei" and (i == 0 or not (line[i - 1].isalnum() or line[i - 1] in "_-./")):
+                    m = _CASE_WORD.match(line, i)
+                    if m:
+                        w = m.group(0)
+                        if w == "case":
+                            top[2] += 1
+                        elif w == "in" and top[2]:
+                            top[3] = True
+                        elif w == "esac" and top[2]:
+                            top[2] -= 1
+                            top[3] = False
+                        i = m.end() - 1
+            elif c == "$" and line.startswith("$(", i) and not line.startswith("$((", i):
+                stack.append([None, 1, 0, False])       # $( at top level: its `)` must not be read as anything else
+                i += 1
         i += 1
-    return mask, (quote, tuple(tuple(x) for x in stack))
+    if len(stack) > _MASK_DEPTH:
+        raise ValueError("substitutions nested deeper than the guard reads")
+    state[0] = quote
+    return mask
 
 
 def strip_heredocs(s: str, bodies=None) -> str:
@@ -186,7 +233,7 @@ def strip_heredocs(s: str, bodies=None) -> str:
     number n of its heredoc (counted in the order the `<<` appear), so that the command that wrote `<<DELIM` takes
     exactly that body: two heredocs with one delimiter, one of them inside `$(...)`, cannot swap."""
     out, pending, count = [], [], 0
-    qstate = (None, ())                                 # quote state at the start of the next command line
+    qstate = [None, []]                                 # quote state, carried from line to line and changed in place
     for line in s.split("\n"):
         if pending:
             delim, dash, keep, buf, n = pending[0]
@@ -202,13 +249,15 @@ def strip_heredocs(s: str, bodies=None) -> str:
                     out.append(line)
             continue
         ends = []
-        mask, qstate = _unquoted_mask(line, qstate)
+        mask = _unquoted_mask(line, qstate)
         for m in HEREDOC_START.finditer(line):
             # `<<<` (here-string) never matches: the char after `<<` would be `<`
             if m.start() > 0 and line[m.start() - 1] == "<":
                 continue
             if not mask[m.start()]:
-                continue                                # `echo "a << b"`, `bash -c 'cat <<EOF ...'`: inside a quoted word, the
+                _MASK["skipped"] += 1                   # evaluate() then also judges the reading in which it IS a heredoc
+                if not _MASK["off"]:
+                    continue                            # `echo "a << b"`, `bash -c 'cat <<EOF ...'`: inside a quoted word, the
                                                         # heredoc (if any) belongs to the parse of that word's text
             before = line[:m.start()]
             if before.count("((") > before.count("))"):
@@ -239,13 +288,24 @@ def _take_body(bodies, target):
     return None
 
 
+_CASE_WORD = re.compile(r"(?:case|esac|in)(?![A-Za-z0-9_./-])")
+
+
 def _match_paren(s: str, i: int) -> int:
-    """s[i] == '(' -> index of its matching ')' (quote-aware), or len(s)."""
+    """s[i] == '(' -> index of its matching ')' (quote-aware), or len(s). Knows `$'...'` (where \\' is an escaped quote),
+    backticks, and that the `)` of a case pattern (`case x in a) ...;; esac`) closes nothing."""
     depth, j, n = 0, i, len(s)
+    cases, pattern = 0, False
     while j < n:
         c = s[j]
         if c == "\\":
             j += 2
+            continue
+        if c == "$" and s.startswith("$'", j):          # $'...': a backslash escapes, \' included
+            j += 2
+            while j < n and s[j] != "'":
+                j += 2 if s[j] == "\\" else 1
+            j += 1
             continue
         if c == "'":
             k = s.find("'", j + 1)
@@ -257,12 +317,37 @@ def _match_paren(s: str, i: int) -> int:
                 j += 2 if s[j] == "\\" else 1
             j += 1
             continue
+        if c == "`":                                    # a backtick substitution: skip to its end (\` is escaped inside)
+            j += 1
+            while j < n and s[j] != "`":
+                j += 2 if s[j] == "\\" else 1
+            j += 1
+            continue
         if c == "(":
             depth += 1
         elif c == ")":
-            depth -= 1
-            if depth == 0:
-                return j
+            if cases and pattern:
+                pattern = False                         # the `)` that ends a case pattern
+            else:
+                depth -= 1
+                if depth == 0:
+                    return j
+        elif c == ";" and s.startswith(";;", j) and cases:
+            pattern = True
+            j += 1
+        elif c in "cei" and not (s[j - 1].isalnum() or s[j - 1] in "_-./"):
+            m = _CASE_WORD.match(s, j)
+            if m:
+                w = m.group(0)
+                if w == "case":
+                    cases += 1
+                elif w == "in" and cases:
+                    pattern = True
+                elif w == "esac" and cases:
+                    cases -= 1
+                    pattern = False
+                j = m.end()
+                continue
         j += 1
     return n
 
@@ -281,6 +366,19 @@ def _extend(cur, more):
         cur = []
     cur.extend(more)
     return cur
+
+
+def _backtick_end(s, j):
+    """Index of the backtick that closes a substitution opened before s[j]: the first one not escaped by a backslash."""
+    n = len(s)
+    while j < n and s[j] != "`":
+        j += 2 if s[j] == "\\" else 1
+    return min(j, n)
+
+
+def _backtick_text(t):
+    """The command inside backticks as bash reads it: \\` is a nested backtick, \\\\ a backslash, \\$ a dollar."""
+    return re.sub(r"\\([`\\$])", r"\1", t)
 
 
 def tokenize(s: str):
@@ -326,9 +424,8 @@ def tokenize(s: str):
                     j = k + 1
                     continue
                 if s[j] == "`":
-                    k = s.find("`", j + 1)
-                    k = n if k < 0 else k
-                    subs.append(s[j + 1:k])
+                    k = _backtick_end(s, j + 1)
+                    subs.append(_backtick_text(s[j + 1:k]))
                     buf.append("`...`")
                     j = k + 1
                     continue
@@ -374,9 +471,8 @@ def tokenize(s: str):
             i = k + 1
             continue
         if c == "`":
-            k = s.find("`", i + 1)
-            k = n if k < 0 else k
-            subs.append(s[i + 1:k])
+            k = _backtick_end(s, i + 1)
+            subs.append(_backtick_text(s[i + 1:k]))
             cur = _extend(cur, list("`...`"))
             i = k + 1
             continue
@@ -613,8 +709,7 @@ def unwrap(words, cwd, vars_, depth):
             # `X="rm -rf"; $X dir`: bash word-splits an unquoted expansion in the program position, so the program is the
             # first word of the value, not the whole value. Only a word that IS a variable's value, so a quoted name with a
             # space ("/opt/my tools/run") stays one program; and only the program word, never the arguments.
-            # A loop variable with several values (`for J in 'echo x' 'touch f'; do $J; done`) is NOT split: its values are
-            # separate commands the parser does not model, so the word stays one unknown program and the rules fail closed.
+            # A loop variable with several values is one command per value: see below.
             if ifs:                                   # IFS=,; J="touch,f"; $J
                 words = words[:i] + [x for x in re.split("[" + re.escape(ifs) + r"\s]+", words[i]) if x] + words[i + 1:]
                 continue
@@ -622,6 +717,17 @@ def unwrap(words, cwd, vars_, depth):
             continue
         if i >= len(words):
             break
+        many = next((v for k, v in vars_.items() if isinstance(v, list) and len(v) > 1 and words[i:i + len(v)] == v), None)
+        if many is not None and depth < 6:
+            # `for J in 'echo x' 'rm -rf dir'; do $J arg; done`: the loop runs one command per value. Each is parsed as its
+            # own command (the value word-split, then the words that follow), so every rule judges the `rm` too.
+            rest = words[i + len(many):]
+            for val in many[:32]:
+                a, c_cwd, w, inner = unwrap(val.split() + rest, cwd, {k: v for k, v in vars_.items() if v is not many}, depth + 1)
+                nested.extend(inner)
+                if a:
+                    nested.append(Cmd(a, val.split() + rest, c_cwd, [], wrappers + w))
+            return [], cwd, wrappers, nested
         w0 = os.path.basename(words[i])
         if w0 == "sudo":
             wrappers.append("sudo")
@@ -1323,12 +1429,22 @@ def evaluate(ctx: Ctx, rules=None, disabled=None, strict=None):
         command = _nonul(ctx.tool_input.get("command") or "")
         if command != (ctx.tool_input.get("command") or ""):
             ctx.tool_input = dict(ctx.tool_input, command=command)      # rules that read the raw text see what bash runs
-        try:
-            cmds = parse(command, ctx.cwd)
-        except Exception as e:                           # RecursionError on absurd nesting: unreadable is "ask", not a pass
-            if strict:
-                raise
-            cmds = [Cmd(["__opaque__", f"the parser could not read it ({type(e).__name__})"], [], ctx.cwd, [], [])]
+        def read(mask_off):
+            _MASK["skipped"], _MASK["off"] = 0, mask_off
+            try:
+                return parse(command, ctx.cwd)
+            except Exception as e:                       # RecursionError on absurd nesting: unreadable is "ask", not a pass
+                if strict:
+                    raise
+                return [Cmd(["__opaque__", f"the parser could not read it ({type(e).__name__})"], [], ctx.cwd, [], [])]
+            finally:
+                _MASK["off"] = False
+
+        cmds = [read(False)]
+        if _MASK["skipped"]:
+            # A `<<WORD` that the quote mask took for text inside a quoted word. Tracking bash's quoting from outside is a
+            # guess, so the command is ALSO judged as if that `<<` opened a heredoc; a refusal from either reading stands.
+            cmds.append(read(True))
     for r in rules:
         decision = overrides.get(r.id, r.decision)
         if r.id in disabled or decision not in SEVERITY or ctx.tool not in r.tools:
@@ -1337,16 +1453,18 @@ def evaluate(ctx: Ctx, rules=None, disabled=None, strict=None):
             d = _call(r, None, ctx, strict)
             if d:
                 hits.append(Hit(r, d if isinstance(d, str) else "", None, decision))
-        elif r.whole:
-            d = _call(r, [c.local_view() for c in cmds] if r.host else cmds, ctx, strict)
-            if d:
-                hits.append(Hit(r, d if isinstance(d, str) else "", None, decision))
-        else:
-            for c in cmds:
-                d = _call(r, c.local_view() if r.host else c, ctx, strict)
+            continue
+        for reading in cmds:                               # one hit per rule, whichever reading gives it
+            if r.whole:
+                d = _call(r, [c.local_view() for c in reading] if r.host else reading, ctx, strict)
                 if d:
-                    hits.append(Hit(r, d if isinstance(d, str) else "", c, decision))
+                    hits.append(Hit(r, d if isinstance(d, str) else "", None, decision))
                     break
+                continue
+            hit = next(((d, c) for c in reading for d in [_call(r, c.local_view() if r.host else c, ctx, strict)] if d), None)
+            if hit:
+                hits.append(Hit(r, hit[0] if isinstance(hit[0], str) else "", hit[1], decision))
+                break
     return hits
 
 
