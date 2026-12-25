@@ -733,6 +733,9 @@ def _brace_words(word: str, limit: int = 64, _work=None) -> list:
 _OPERAND_TAKERS = {"rm", "rmdir", "unlink", "shred", "truncate", "mv", "chmod", "chown", "chgrp", "chattr", "setfacl"}
 
 
+_LEFT_BRACES = re.compile(r"\{[^{}]{1,64}\}")
+
+
 def _takes_away(c):
     return c.name in _OPERAND_TAKERS or c.name == "find" and any(x in ("-delete", "-exec", "-execdir", "-ok", "-okdir") for x in c.args) \
         or c.name == "rsync" and any(x.startswith("--del") for x in c.args)
@@ -742,9 +745,7 @@ def _starred(c):
     """`c` with each sequence that was left unexpanded read as `*`, or `c` itself when it holds none."""
     argv = c.argv[:1]
     for w in c.argv[1:]:
-        new = w
-        for seq in _SEQ["seen"]:
-            new = new.replace(seq, "*")
+        new = _LEFT_BRACES.sub(lambda m: "*" if m.group(0) in _SEQ["seen"] else m.group(0), w)
         argv.append(w if new == w else re.sub(r"\*{2,}", "*", new))
     if argv == c.argv:
         return c
