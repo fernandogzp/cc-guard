@@ -168,7 +168,7 @@ must not:
 
 ```
 $ python3 cc_guard.py test
-cc-guard test: 1293/1293 examples ok, 57 rules, 0 failure(s)
+cc-guard test: 1326/1326 examples ok, 57 rules, 0 failure(s)
 ```
 
 The unit tests cover the hook's input and output, the parser, the config, rules of your own, a real
@@ -177,10 +177,10 @@ git repository for the work-tree probe, and the two companions:
 ```
 $ python3 -m unittest -q test_cc_guard
 ----------------------------------------------------------------------
-Ran 104 tests in 59.253s
+Ran 108 tests in 67.568s
 
 OK
-cc-guard test: 1293/1293 examples ok, 57 rules, 0 failure(s)
+cc-guard test: 1326/1326 examples ok, 57 rules, 0 failure(s)
 ```
 
 `check` shows what the hook would say about one command. A denied or asked command exits with code 3:
@@ -233,7 +233,7 @@ Every decision is logged by rule id. The command itself is not logged, only a ha
 
 ```
 $ python3 cc_guard.py status
-cc-guard 1.1.5, last 1 day(s): on; 57 rules (0 off, 1 changed); hook errors (failed open): 0
+cc-guard 1.1.6, last 1 day(s): on; 57 rules (0 off, 1 changed); hook errors (failed open): 0
       1  deny  attended   pkill-pgrep-f
 ```
 
@@ -243,14 +243,14 @@ cc-guard 1.1.5, last 1 day(s): on; 57 rules (0 off, 1 changed); hook errors (fai
 $ python3 cc_guard.py explain force-push
 force-push: deny   tools: Bash
 why:    a plain force push overwrites whatever is on the remote branch, including commits someone else pushed after your last fetch
-fix:    git push --force-with-lease (same effect, but it refuses when the remote has commits you have not seen)
+fix:    git push --force-with-lease (same effect, but it refuses when the remote has commits you have not seen), without --force, -f or a +refspec beside it: git then skips the lease
 source: general: --force-with-lease is the drop-in safe form
 blocks, for example:
+    git commit -m "$(echo fix the case in parser)"; git push --force
     git push --force
+    G="git push --force"; $G origin main
     git push -f origin feature
     git push origin +feature
-    git -C ~/proj push --force origin HEAD
-    git push -fu origin x
 lets through, for example:
     git push --force-with-lease
     git push --force-with-lease=feature origin feature
@@ -272,8 +272,8 @@ This run used a throwaway home directory, to show what it does:
 $ HOME=/tmp/ccg-demo/fake-home ./install.sh
 
 OK
-cc-guard test: 1293/1293 examples ok, 57 rules, 0 failure(s)
-cc-guard test: 1293/1293 examples ok, 57 rules, 0 failure(s)
+cc-guard test: 1326/1326 examples ok, 57 rules, 0 failure(s)
+cc-guard test: 1326/1326 examples ok, 57 rules, 0 failure(s)
 installed b212aa1 2026-12-07T16:12:43Z -> /tmp/ccg-demo/fake-home/.local/lib/cc-guard
 $ ls /tmp/ccg-demo/fake-home/.local/lib/cc-guard /tmp/ccg-demo/fake-home/.local/bin
 /tmp/ccg-demo/fake-home/.local/bin:
