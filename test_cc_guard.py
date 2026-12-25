@@ -1125,6 +1125,25 @@ class GuardSwitchExemptions115(unittest.TestCase):
         self.assertLess(time.process_time() - start, 3)
 
 
+class OneLongWord116(unittest.TestCase):
+    def test_looking_for_a_password_in_a_url_is_linear(self):
+        import rules as R
+        words = ["a" * 50000, "--token=" + "a" * 50000, "http://" + "a" * 50000, "a." * 25000]
+        t = cpu()
+        for w in words:
+            self.assertFalse(R._url_password([w]))
+        R._url_password(["x://u:p@[" * 5000])
+        self.assertLess(cpu() - t, 1.0)
+
+    def test_the_passwords_it_still_finds(self):
+        import rules as R
+        for w in ("postgres://a:b@db/x", "1.git+ssh://a:b@h/x", "--url=https://a:b@h", "a" * 50000 + "://u:p@h",
+                  "x://u:p@[a/b]", "redis://:pw@cache"):
+            self.assertTrue(R._url_password([w]), w[-30:])
+        for w in ("123://a:b@h", "https://u:p@localhost/x", "https://u:p@[::1]:1/", "https://u@h/a:b@c"):
+            self.assertFalse(R._url_password([w]), w)
+
+
 class HookDeadline(unittest.TestCase):
     """A judgement that outlasts the deadline answers "ask" (unattended: "deny"); it never ends as a silent pass."""
 

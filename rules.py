@@ -702,7 +702,9 @@ MYSQL_VALUE_OPTS = ("-e", "-h", "-u", "-P", "-S", "-D", "-B", "--execute", "--ho
 # curl: `-u user:pw` / `--user user:pw` / `--proxy-user user:pw`; its other short options that take a value are skipped
 CURL_USER_OPTS = ("-u", "--user", "--proxy-user", "-U")
 CURL_SHORT_VALUE = set("AbcCdeEFHKmoPQrtTuUwxXyYz")
-URL_PASSWORD = re.compile(r"[A-Za-z][A-Za-z0-9+.\-]*://[^/:@\s]*:[^/@\s?#]+@(\[[^\]\s]*\]|[^/:?#@\s]*)")   # scheme://user:password@host
+#: scheme://user:password@host. A match starts only where a run of scheme characters starts, and the run holds a letter: tried
+#: from every letter instead, one very long word took seconds of CPU.
+URL_PASSWORD = re.compile(r"(?<![A-Za-z0-9+.\-])[0-9+.\-]*[A-Za-z][A-Za-z0-9+.\-]*://[^/:@\s]*:[^/@\s?#]+@(\[[^\]\[/\s]*\]|[^/:?#@\s]*)")
 LOOPBACK = re.compile(r"(?i)^(localhost|127(\.\d{1,3}){3}|0\.0\.0\.0|\[?::1\]?)$")
 SHELL_ASSIGNERS = {"export", "local", "declare", "readonly", "typeset"}        # builtins: nothing reaches any argv
 MESSAGE_GIT = {"commit", "tag", "merge", "notes"}
