@@ -1144,6 +1144,22 @@ class OneLongWord116(unittest.TestCase):
             self.assertFalse(R._url_password([w]), w)
 
 
+class LongSequences116(unittest.TestCase):
+    def args(self, s):
+        return [c.args for c in G.parse(s, H) if c.name != "__opaque__"]
+
+    def test_what_deletes_is_also_read_with_a_star(self):
+        self.assertEqual(self.args("rm x{1..100}y"), [["x{1..100}y"], ["x*y"]])
+        self.assertEqual(self.args("chmod 600 k{a..z}{a..z}"), [["600", "k{a..z}{a..z}"], ["600", "k*"]])
+        self.assertIn(["-rf", "a*"], self.args("for i in {1..100}; do rm -rf a$i; done"))
+
+    def test_it_stays_literal_everywhere_else(self):
+        self.assertEqual(self.args("mkdir -p d{1..200}"), [["-p", "d{1..200}"]])
+        self.assertEqual(self.args("echo {1..100}"), [["{1..100}"]])
+        self.assertEqual(self.args("rm x{1..3}"), [["x1", "x2", "x3"]])
+        self.assertEqual(self.args("rm '{x}' {y}"), [["{x}", "{y}"]])
+
+
 class HookDeadline(unittest.TestCase):
     """A judgement that outlasts the deadline answers "ask" (unattended: "deny"); it never ends as a silent pass."""
 

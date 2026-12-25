@@ -640,7 +640,9 @@ def unbrace(word: str) -> str:
 _SEQ_NUM = re.compile(r"(-?\d{1,18})\.\.(-?\d{1,18})(?:\.\.(-?\d{1,18}))?")
 _SEQ_CHR = re.compile(r"([A-Za-z])\.\.([A-Za-z])(?:\.\.(-?\d{1,18}))?")
 _SEQ_BUDGET = (2048, 32768)                   # values, and characters of the words they make: past either, the command is opaque
-_SEQ = {"left": _SEQ_BUDGET[0], "chars": _SEQ_BUDGET[1], "over": False, "off": False}   # what one command may still expand
+_SEQ = {"left": _SEQ_BUDGET[0], "chars": _SEQ_BUDGET[1], "over": False, "off": False,    # what one command may still expand
+        "seen": set()}                                                                   # its unquoted sequences, as written
+_MARKED_BODY = re.compile(f"{BRACE_OPEN}([^{BRACE_OPEN}{BRACE_CLOSE},]{{1,64}}){BRACE_CLOSE}")
 
 
 def _brace_sequence(body: str, limit: int):
@@ -665,6 +667,8 @@ def _brace_sequence(body: str, limit: int):
 def brace_words(word: str, limit: int = 64) -> list:
     """_brace_words, and when a sequence pushes a word past `limit` so that nothing of it expands, the word once more with the
     sequences literal: its comma groups still expand (`~/.cache/{pip,{1..64}}`)."""
+    if BRACE_OPEN in word:
+        _SEQ["seen"].update("{" + b + "}" for b in _MARKED_BODY.findall(word) if _SEQ_NUM.fullmatch(b) or _SEQ_CHR.fullmatch(b))
     out = _brace_words(word, limit)
     if len(out) == 1 and BRACE_OPEN in word and ".." in word and "{" in out[0] and not _LEGACY["on"]:
         _SEQ["off"] = True
@@ -722,6 +726,49 @@ def _brace_words(word: str, limit: int = 64, _work=None) -> list:
             return [unbrace(word)]
         out += sub
         last = c + 1
+    return out
+
+
+#: Programs that delete, move or change the permissions of what they are given.
+_OPERAND_TAKERS = {"rm", "rmdir", "unlink", "shred", "truncate", "mv", "chmod", "chown", "chgrp", "chattr", "setfacl"}
+
+
+def _takes_away(c):
+    return c.name in _OPERAND_TAKERS or c.name == "find" and any(x in ("-delete", "-exec", "-execdir", "-ok", "-okdir") for x in c.args) \
+        or c.name == "rsync" and any(x.startswith("--del") for x in c.args)
+
+
+def _starred(c):
+    """`c` with each sequence that was left unexpanded read as `*`, or `c` itself when it holds none."""
+    argv = c.argv[:1]
+    for w in c.argv[1:]:
+        new = w
+        for seq in _SEQ["seen"]:
+            new = new.replace(seq, "*")
+        argv.append(w if new == w else re.sub(r"\*{2,}", "*", new))
+    if argv == c.argv:
+        return c
+    out = copy.copy(c)
+    out.argv = argv
+    return out
+
+
+def _with_starred_operands(cmds):
+    """A sequence too long to expand stays literal, and `~/.ss{a..z}{a..z}` then names no file the rules know. For what deletes,
+    moves or changes permissions, such a command is judged a second time, right after itself, with `*` in place of the
+    sequence: a path that is a glob. The command as written stays, so a refusal from either stands."""
+    out = []
+    for c in cmds:
+        out.append(c)
+        if not _takes_away(c):
+            continue
+        again = _starred(c)
+        fed = c.piped_from if "xargs" in c.wrappers else None          # `echo DIR{1..99} | xargs rm`: the operands are its words
+        if fed is not None and _starred(fed) is not fed:
+            again = copy.copy(again)
+            again.piped_from = _starred(fed)
+        if again is not c:
+            out.append(again)
     return out
 
 
@@ -1308,6 +1355,7 @@ def parse(command: str, cwd: str, vars_=None, depth=0, bodies=None):
     if depth == 0:
         _SEQ["left"], _SEQ["chars"] = _SEQ_BUDGET
         _SEQ["over"] = False
+        _SEQ["seen"].clear()
         _LIST["left"], _LIST["over"] = _LIST_BUDGET, False
         _CDPATH["left"] = _CDPATH_BUDGET
         _ARITH["found"] = 0
@@ -1524,6 +1572,8 @@ def parse(command: str, cwd: str, vars_=None, depth=0, bodies=None):
         out.append(Cmd(["__opaque__", "a longer `for` list than the guard expands"], [], cwd, [], []))
     if depth == 0 and _SEQ["over"]:
         out.append(Cmd(["__opaque__", "more brace sequences than the guard expands"], [], cwd, [], []))
+    if depth == 0 and _SEQ["seen"] and not _LEGACY["on"]:
+        out = _with_starred_operands(out)
     return out
 
 
