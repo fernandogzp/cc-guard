@@ -1216,3 +1216,17 @@ class Packaging(unittest.TestCase):
                     script = h["command"].split("${CLAUDE_PLUGIN_ROOT}/")[1].split('"')[0]
                     self.assertTrue(os.path.isfile(os.path.join(HERE, script)), (event, script))
                     self.assertLessEqual(h.get("timeout", 600), 30, event)
+
+
+class ParseRegressionTests(unittest.TestCase):
+    def test_a_long_brace_sequence_hides_nothing_beside_it(self):
+        cmds = G.parse("for x in {1..33} ~/.ssh; do rm -rf $x; done", H)
+        self.assertIn(H + "/.ssh", cmds[0].args)
+
+    def test_text_piped_to_a_shell_is_followed_four_levels_down(self):
+        def nested(n):
+            if n == 0:
+                return "echo MARK"
+            return "cat <<'DELIM%d' | bash\n%s\nDELIM%d" % (n, nested(n - 1), n)
+        cmds = G.parse(nested(4), H)
+        self.assertIn(["echo", "MARK"], [c.argv for c in cmds])
