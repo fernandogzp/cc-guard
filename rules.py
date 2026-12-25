@@ -3164,10 +3164,10 @@ def git_discard_work(cmds, ctx):
 
 
 _GIT_VALUED = ("-C", "-c", "--git-dir", "--work-tree", "--namespace", "--config-env", "--super-prefix")
-_GIT_COMMANDS = set("""add am apply archive bisect blame branch bundle cat-file checkout cherry cherry-pick clean clone commit
-config describe diff fetch for-each-ref format-patch fsck gc grep init lfs log ls-files ls-remote ls-tree maintenance merge mv
+_GIT_COMMANDS = set("""add am annex apply archive bisect blame branch bundle cat-file checkout cherry cherry-pick clean clone commit
+config describe diff fetch flow for-each-ref format-patch fsck gc grep init lfs log ls-files ls-remote ls-tree maintenance merge mv
 notes prune pull push range-diff rebase reflog remote repack reset restore revert rev-list rev-parse rm shortlog show show-ref
-sparse-checkout stash status submodule subtree switch symbolic-ref tag update-index update-ref verify-commit worktree""".split())
+sparse-checkout stash status submodule subtree svn switch symbolic-ref tag update-index update-ref verify-commit worktree""".split())
 
 
 def _push(cmd):
@@ -3248,7 +3248,7 @@ def _overrides_lease(rest):
              "git push --force --no-force --force-with-lease origin x", "git push --force-with-lease --dry --force origin x",
              "git push --force-with-lease -o +x origin y", "git push --force-with-lease -qo +x origin y",
              "git push --force-with-lease --repo +x origin", 'git push -o "note --force" origin x',
-             "git --git-dir .git push --force-with-lease origin x", "for r in a b; do git -C $r fetch -f; done",
+             "git --git-dir .git push --force-with-lease origin x", "for r in a b; do git -C $r fetch -f; done", "git -C repo annex push -f",
              'for r in a b; do git -C ~/$r stash push -m "+wip"; done'])
 def force_push(cmd, ctx):
     p = _push(cmd)
@@ -3272,7 +3272,7 @@ def _default_branches(d, ctx):
       "general (default branches: main, master, the remote's HEAD, plus config default_branches)",
       block=['git push --force-with-lease origin develop', "git push --force-with-lease origin main", "git push origin :main", "git push origin --delete master",
              "git push --mirror", "cd ~/proj && git push --force-with-lease",
-             "git push --mirr origin", "git --git-dir .git push --force-with-lease origin main",
+             "git push --mirr origin", "git push --m origin", "git --git-dir .git push --force-with-lease origin main",
              "for r in a b; do git -C $r push --force-with-lease origin main; done", "git push -f origin HEAD:main",
              "git push --force-with-lease origin feature:master"],
       allow=["git push origin main", "git push --force-with-lease origin feature", "git push origin --delete feature",
@@ -3283,7 +3283,7 @@ def push_default_branch(cmd, ctx):
     if not p:
         return False
     rest, d = p
-    if any(len(a) > 3 and "--mirror".startswith(a) for a in rest):     # git takes `--mirr` too
+    if any(len(a) > 2 and "--mirror".startswith(a) for a in rest):     # git takes `--mirr` and `--m` too
         return "--mirror overwrites every branch and tag on the remote"
     force = _push_force(rest)
     deleting = any(a in ("--delete", "-d") for a in rest)

@@ -6,10 +6,10 @@
 
 - `force-push`: `--force`, `-f` and a `+refspec` are denied beside `--force-with-lease` too. git then skips the lease, so
   `git push --force --force-with-lease origin x` and `git push --force-with-lease origin +x` are plain force pushes, and
-  both passed. A forced push also passed in a loop over repositories (`for r in a b; do git -C $r push -f; done`), with
-  the options kept in a variable (`F="--force origin x"; git push $F`), and behind `git --git-dir DIR`, `--work-tree DIR`
+  both passed. A forced push also passed in a loop over repositories (`for r in a b; do git -C $r push -f; done`; it still
+  does when a later repository is named like a git command, such as `config`), with the options kept in a variable (`F="--force origin x"; git push $F`), and behind `git --git-dir DIR`, `--work-tree DIR`
   or `--namespace X` written as two words.
-- `push-default-branch` reads the same loops and git options, and `--mirr` as the `--mirror` git takes it for.
+- `push-default-branch` reads the same loops and git options, and `--m` or `--mirr` as the `--mirror` git takes them for.
   `git --git-dir .git push --force-with-lease origin main` and `git push --mirr origin` passed.
 - A brace sequence too long to expand hid what a command deletes or moves: `rm -rf ~/.s{a..z}{a..z}` passed, with
   `~/.ssh` among its 676 results. For `rm`, `rmdir`, `unlink`, `shred`, `truncate`, `mv`, `chmod`, `chown`, `chgrp`,

@@ -758,8 +758,8 @@ def _with_starred_operands(cmds):
     """A sequence too long to expand stays literal, and `~/.ss{a..z}{a..z}` then names no file the rules know. For what deletes,
     moves or changes permissions, such a command is judged a second time, right after itself, with `*` in place of the
     sequence: a path that is a glob. The command as written stays, so a refusal from either stands."""
-    out = []
-    for c in cmds:
+    out, k = [], -1
+    for k, c in enumerate(cmds):
         out.append(c)
         if not _takes_away(c):
             continue
@@ -768,9 +768,13 @@ def _with_starred_operands(cmds):
         if fed is not None and _starred(fed) is not fed:
             again = copy.copy(again)
             again.piped_from = _starred(fed)
-        if again is not c:
+        if again is not c:                                             # a glob is compared with every protected path: it costs like one in a list
+            _LIST["left"] -= 7 * sum(map(is_glob, again.argv[1:]))
+            if _LIST["left"] < 0:
+                _LIST["over"] = True                                   # the command as written is still judged, and it is asked about
+                break
             out.append(again)
-    return out
+    return out + cmds[k + 1:]
 
 
 class Cmd:
@@ -1569,12 +1573,12 @@ def parse(command: str, cwd: str, vars_=None, depth=0, bodies=None):
                 c.captured = True                 # its stdout feeds a word, not the terminal
                 c.consumers = users               # ...of these commands (those whose words hold the substitution); [] = unclear
             out.append(c)
+    if depth == 0 and _SEQ["seen"] and not _LEGACY["on"]:
+        out = _with_starred_operands(out)
     if depth == 0 and _LIST["over"]:
         out.append(Cmd(["__opaque__", "a longer `for` list than the guard expands"], [], cwd, [], []))
     if depth == 0 and _SEQ["over"]:
         out.append(Cmd(["__opaque__", "more brace sequences than the guard expands"], [], cwd, [], []))
-    if depth == 0 and _SEQ["seen"] and not _LEGACY["on"]:
-        out = _with_starred_operands(out)
     return out
 
 
