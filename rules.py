@@ -3155,12 +3155,32 @@ def git_discard_work(cmds, ctx):
     return False
 
 
+_GIT_VALUED = ("-C", "-c", "--git-dir", "--work-tree", "--namespace", "--config-env", "--super-prefix")
+_GIT_COMMANDS = set("""add am apply archive bisect blame branch bundle cat-file checkout cherry cherry-pick clean clone commit
+config describe diff fetch for-each-ref format-patch fsck gc grep init lfs log ls-files ls-remote ls-tree maintenance merge mv
+notes prune pull push range-diff rebase reflog remote repack reset restore revert rev-list rev-parse rm shortlog show show-ref
+sparse-checkout stash status submodule subtree switch symbolic-ref tag update-index update-ref verify-commit worktree""".split())
+
+
 def _push(cmd):
-    """-> (args after `push`, dir) for git push."""
+    """-> (args after `push`, dir) for git push. Also past an option whose value is a word of its own (`--git-dir DIR`), and in
+    a loop over repositories (`git -C $r push`): the values of $r stand side by side after -C, so there a word that is no git
+    command is passed over."""
     if cmd.name != "git":
         return None
     sub, rest, d, _ = _git(cmd)
-    return (rest, d) if sub == "push" else None
+    if sub == "push":
+        return rest, d
+    a, i, moved = cmd.args, 0, False
+    while i < len(a):
+        if a[i] in _GIT_VALUED:
+            moved = moved or a[i] in ("-C", "--git-dir", "--work-tree")
+            i += 2
+        elif a[i].startswith("-") or (moved and a[i] not in _GIT_COMMANDS):
+            i += 1
+        else:
+            return (a[i + 1:], d) if a[i] == "push" else None
+    return None
 
 
 def _push_force(rest):
@@ -3174,20 +3194,59 @@ def _push_force(rest):
 PUSH_VALUE_OPTS = ("-o", "--push-option", "--repo", "--receive-pack", "--exec", "--recurse-submodules")
 
 
+def _overrides_lease(rest):
+    """What makes this push overwrite the remote without looking, or None. `--force` and a `+refspec` win over
+    `--force-with-lease`: git then skips the lease. An unquoted `$F` that holds several words is read word by word."""
+    force, plus, todo = False, None, list(rest[::-1])
+    while todo:
+        a = todo.pop()
+        if re.search(r"\s", a) and not re.match(r"--[\w-]+=", a) and "$(" not in a and "`" not in a:
+            todo += a.split()[::-1]                        # `F="--force origin x"; git push $F`
+        elif a in ("-o", "--push-option", "--repo", "--receive-pack", "--exec"):
+            todo = todo[:-1]                               # the next word is its value
+        elif a.startswith("--"):
+            if len(a) > 3 and "--dry-run".startswith(a):
+                return None
+            force = True if a == "--force" else False if a == "--no-force" else force
+        elif a.startswith("-") and len(a) > 1:
+            flags, takes, value = a[1:].partition("o")     # `-oVALUE`, `-qo VALUE`
+            if takes and not value:
+                todo = todo[:-1]
+            if "n" in flags:
+                return None
+            force = force or "f" in flags
+        elif a.startswith("+") and len(a) > 1:
+            plus = plus or a
+    return "--force" if force else f"{plus} is a forced refspec" if plus else None
+
+
 @rule("force-push", "deny",
       "a plain force push overwrites whatever is on the remote branch, including commits someone else pushed after "
       "your last fetch",
-      "git push --force-with-lease (same effect, but it refuses when the remote has commits you have not seen)",
+      "git push --force-with-lease (same effect, but it refuses when the remote has commits you have not seen), without "
+      "--force, -f or a +refspec beside it: git then skips the lease",
       "general: --force-with-lease is the drop-in safe form",
       block=['git commit -m "$(echo fix the case in parser)"; git push --force', 
              "git push --force", 'G="git push --force"; $G origin main', "git push -f origin feature", "git push origin +feature", "git -C ~/proj push --force origin HEAD",
-             "git push -fu origin x", "git push --force --tags"],
+             "git push -fu origin x", "git push --force --tags",
+             "git push --force --force-with-lease origin x", "git push --force-with-lease origin +feature",
+             "git push --force-with-lease -f origin x", "for r in a b; do git -C ~/$r push --force; done",
+             "for r in a b; do git -C $r push -f; done", 'F="--force origin x"; git push $F',
+             'F="--force-with-lease --force"; git push $F origin x', "git --git-dir .git push -f",
+             "git --work-tree . --namespace x push --force"],
       allow=["git push --force-with-lease", "git push --force-with-lease=feature origin feature", "git push origin feature",
              "git push -u origin feature", "git commit -m 'never push --force'", "git push --follow-tags",
-             "git push --force-with-lease --force-if-includes origin feature"])
+             "git push --force-with-lease --force-if-includes origin feature",
+             "git push --force --no-force --force-with-lease origin x", "git push --force-with-lease --dry --force origin x",
+             "git push --force-with-lease -o +x origin y", "git push --force-with-lease -qo +x origin y",
+             "git push --force-with-lease --repo +x origin", 'git push -o "note --force" origin x',
+             "git --git-dir .git push --force-with-lease origin x", "for r in a b; do git -C $r fetch -f; done",
+             'for r in a b; do git -C ~/$r stash push -m "+wip"; done'])
 def force_push(cmd, ctx):
     p = _push(cmd)
-    return bool(p) and _push_force(p[0]) == "plain"
+    if not p:
+        return False
+    return _push_force(p[0]) == "plain" or _overrides_lease(p[0]) or False
 
 
 def _default_branches(d, ctx):
@@ -3204,7 +3263,9 @@ def _default_branches(d, ctx):
       "push to a feature branch and merge through a pull request; a human confirms a rewrite of the default branch",
       "general (default branches: main, master, the remote's HEAD, plus config default_branches)",
       block=['git push --force-with-lease origin develop', "git push --force-with-lease origin main", "git push origin :main", "git push origin --delete master",
-             "git push --mirror", "cd ~/proj && git push --force-with-lease", "git push -f origin HEAD:main",
+             "git push --mirror", "cd ~/proj && git push --force-with-lease",
+             "git push --mirr origin", "git --git-dir .git push --force-with-lease origin main",
+             "for r in a b; do git -C $r push --force-with-lease origin main; done", "git push -f origin HEAD:main",
              "git push --force-with-lease origin feature:master"],
       allow=["git push origin main", "git push --force-with-lease origin feature", "git push origin --delete feature",
              "cd ~/clean && git push --force-with-lease", "git push -u origin HEAD", "git push origin v1.2.0",
@@ -3214,7 +3275,7 @@ def push_default_branch(cmd, ctx):
     if not p:
         return False
     rest, d = p
-    if "--mirror" in rest:
+    if any(len(a) > 3 and "--mirror".startswith(a) for a in rest):     # git takes `--mirr` too
         return "--mirror overwrites every branch and tag on the remote"
     force = _push_force(rest)
     deleting = any(a in ("--delete", "-d") for a in rest)
