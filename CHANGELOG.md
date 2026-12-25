@@ -1,5 +1,24 @@
 # Changelog
 
+## 1.1.6
+
+### Fixed
+
+- `force-push`: `--force`, `-f` and a `+refspec` are denied beside `--force-with-lease` too. git then skips the lease, so
+  `git push --force --force-with-lease origin x` and `git push --force-with-lease origin +x` are plain force pushes, and
+  both passed. A forced push also passed in a loop over repositories (`for r in a b; do git -C $r push -f; done`), with
+  the options kept in a variable (`F="--force origin x"; git push $F`), and behind `git --git-dir DIR`, `--work-tree DIR`
+  or `--namespace X` written as two words.
+- `push-default-branch` reads the same loops and git options, and `--mirr` as the `--mirror` git takes it for.
+  `git --git-dir .git push --force-with-lease origin main` and `git push --mirr origin` passed.
+- A brace sequence too long to expand hid what a command deletes or moves: `rm -rf ~/.s{a..z}{a..z}` passed, with
+  `~/.ssh` among its 676 results. For `rm`, `rmdir`, `unlink`, `shred`, `truncate`, `mv`, `chmod`, `chown`, `chgrp`,
+  `chattr`, `setfacl`, a `find` that deletes or runs something and `rsync --delete`, the command is now also judged with
+  `*` in place of the sequence. Everywhere else it stays literal, and `rm -f part{0001..5000}.csv` still passes. This is
+  stricter than what bash will do in some places: `rm -rf {1..100}` in the home directory is judged as `rm -rf *`.
+- `secret-in-argv` took seconds of CPU on one word of 50,000 letters, on the way to the hook's deadline. Looking for a
+  password inside a URL now takes linear time.
+
 ## 1.1.5
 
 ### Fixed
