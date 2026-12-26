@@ -1231,6 +1231,26 @@ class ParseRegressionTests(unittest.TestCase):
         cmds = G.parse(nested(4), H)
         self.assertIn(["echo", "MARK"], [c.argv for c in cmds])
 
+    def test_a_backslash_inside_backticks_escapes_one_character(self):
+        # `\`` inside backticks is an escaped backtick and the very next ` closes the substitution,
+        # so the heredoc after it is real and its body is data (a backslash skipping one character
+        # wider would swallow that closing backtick and read the body as commands)
+        cmds = G.parse("echo `echo \\`` cat <<EOF\nrm -rf ~/data/index\nEOF", H)
+        self.assertNotIn("rm", [c.name for c in cmds])
+        self.assertEqual(cmds[0].heredocs, ["rm -rf ~/data/index"])
+
+    def test_esac_closes_exactly_the_case_it_matched(self):
+        # after `esac` no case is open any more: the `in` of `for f in` sets no pattern, the `)`
+        # closes the substitution, the quote ends there and the heredoc after it is real (a case
+        # count left at one would read the body as commands)
+        cmds = G.parse('echo "$(case x in a) true;; esac; for f in *; do :; done)" <<EOF\nrm -rf ~/data/index\nEOF', H)
+        self.assertNotIn("rm", [c.name for c in cmds])
+        self.assertEqual(cmds[0].heredocs, ["rm -rf ~/data/index"])
+
+    def test_a_command_after_an_escaped_backtick_is_still_seen(self):
+        cmds = G.parse("echo `echo \\``; rm -rf ~/.ssh", H)
+        self.assertIn("rm", [c.name for c in cmds])
+
 
 class MainCliContract(unittest.TestCase):
     """What the command line answers, in a process of its own where the guard must find its own rules."""
