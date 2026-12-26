@@ -1230,3 +1230,25 @@ class ParseRegressionTests(unittest.TestCase):
             return "cat <<'DELIM%d' | bash\n%s\nDELIM%d" % (n, nested(n - 1), n)
         cmds = G.parse(nested(4), H)
         self.assertIn(["echo", "MARK"], [c.argv for c in cmds])
+
+
+class MainCliContract(unittest.TestCase):
+    """What the command line answers, in a process of its own where the guard must find its own rules."""
+
+    def test_version_and_dashdash_version_return_zero(self):
+        import contextlib
+        import io
+        for argv in (["version"], ["--version"]):
+            buf = io.StringIO()
+            with contextlib.redirect_stdout(buf):
+                self.assertEqual(G.main(argv), 0)
+            self.assertIn("cc-guard", buf.getvalue())
+
+    def test_status_reports_the_days_it_was_asked_for(self):
+        with tempfile.TemporaryDirectory() as t:
+            os.makedirs(os.path.join(t, "conf"))
+            env = dict(os.environ, CC_GUARD_STATE=os.path.join(t, "state"), CC_GUARD_CONF=os.path.join(t, "conf"))
+            r = subprocess.run(PY + [os.path.join(HERE, "cc_guard.py"), "status", "--days", "5"],
+                               capture_output=True, text=True, env=env, timeout=60)
+            self.assertEqual(r.returncode, 0, r.stderr)
+            self.assertIn("last 5 day(s)", r.stdout)
