@@ -1278,3 +1278,21 @@ class MainCliContract(unittest.TestCase):
                                capture_output=True, text=True, env=env, timeout=60)
             self.assertEqual(r.returncode, 0, r.stderr)
             self.assertIn("last 5 day(s)", r.stdout)
+
+
+class ReplayDays(Case):
+    def test_replay_uses_the_days_asked_for(self):
+        box = self.box()
+        home = os.path.join(box.tmp.name, "home")
+        d = os.path.join(home, ".claude", "projects", "-proj")
+        os.makedirs(d)
+        line = json.dumps({"cwd": "/tmp", "message": {"content": [
+            {"type": "tool_use", "name": "Bash", "input": {"command": "pkill -f x"}}]}})
+        p = os.path.join(d, "old.jsonl")
+        spit(p, line + "\n")
+        four_days_ago = time.time() - 4 * 86400
+        os.utime(p, (four_days_ago, four_days_ago))
+        r = subprocess.run(PY + [os.path.join(HERE, "cc_guard.py"), "replay", "--days", "5"], capture_output=True,
+                           text=True, env=dict(box.env, HOME=home), timeout=60)
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertIn("replayed 1 Bash commands from the last 5 day(s)", r.stdout)
