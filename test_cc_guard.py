@@ -1251,6 +1251,12 @@ class ParseRegressionTests(unittest.TestCase):
         cmds = G.parse("echo `echo \\``; rm -rf ~/.ssh", H)
         self.assertIn("rm", [c.name for c in cmds])
 
+    def test_case_as_an_argument_inside_a_substitution_does_not_hide_what_follows(self):
+        # `case` in `grep -c case in f` is an argument, not the keyword: the ')' closes $(...) and
+        # the command after it still runs as its own command
+        cmds = G.parse('echo "$(grep -c case in f)"; rm -rf /tmp/x', "/tmp")
+        self.assertIn(["rm", "-rf", "/tmp/x"], [c.argv for c in cmds])
+
 
 class MainCliContract(unittest.TestCase):
     """What the command line answers, in a process of its own where the guard must find its own rules."""
