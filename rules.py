@@ -2801,6 +2801,8 @@ def _runs_tests(c):
         return True
     if n == "coverage" and a[:1] == ["run"]:
         return True
+    if a[:1] in (["add"], ["why"], ["remove"]):
+        return False                                  # `uv add pytest`, `pnpm why vitest`: nothing is run
     return n in _RUNNER_FRONTS and any(os.path.basename(x) in _TEST_RUNNERS or x == "test" for x in a)
 
 
@@ -2842,7 +2844,9 @@ def _runs_tests(c):
              "pytest -q | tail -1; git status; git diff --stat",
              "git commit -m x && pytest -q | tail -1", "bash -o pipefail -c 'pytest -q | tail -1 && git commit -m x'",
              "bash -euo pipefail -c 'make test | tail && git push'", "set -o pipefail; python3 -mpytest | tail && git commit -m x",
-             "coverage report | tail -3 && git commit -m x", "make build | tail -3 && git commit -m x"])
+             "coverage report | tail -3 && git commit -m x", "make build | tail -3 && git commit -m x",
+             "uv add --dev pytest 2>&1 | tail -3 && git commit -am x", "pnpm add -D vitest | tail -3 && git commit -am x",
+             "pnpm why vitest | head; git commit -m x", "poetry remove pytest | tail -1 && git commit -am x"])
 def test_pipe_then_commit(cmds, ctx):
     if any("PIPESTATUS" in x for c in cmds if c.name != "git" for x in c.argv):
         return False
