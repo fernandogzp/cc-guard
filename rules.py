@@ -3081,7 +3081,7 @@ def _git_discard(cmd):
             return "git checkout --force", d, None, "tracked"
         if "--" in rest:
             paths = rest[rest.index("--") + 1:]
-            return ("git checkout -- <paths>", d, paths, "tracked") if paths else None
+            return ("git checkout -- <paths>", d, paths, "tracked") if paths or "xargs" in cmd.wrappers else None
         pos = [a for a in rest if not a.startswith("-")]
         if pos and not any(a in ("-b", "-B", "--orphan", "-t", "--track") for a in rest) and \
                 all(a == "." or exists(_abspath(a, d)) for a in pos):
@@ -3094,14 +3094,15 @@ def _git_discard(cmd):
         staged_only = any(a in ("--staged", "-S") for a in rest) and not any(a in ("--worktree", "-W") for a in rest)
         paths = _positionals(cmd, with_value=("-s", "--source", "-C", "-c"))
         paths = paths[paths.index("restore") + 1:] if "restore" in paths else paths
-        return None if staged_only or not paths else ("git restore", d, paths, "tracked")
+        return None if staged_only or not (paths or "xargs" in cmd.wrappers) else ("git restore", d, paths, "tracked")
     if sub == "switch" and any(a in ("-f", "--force", "--discard-changes") for a in rest):
         return "git switch --discard-changes", d, None, "tracked"
     if sub == "clean":
         short = set("".join(a[1:] for a in flags if not a.startswith("--")))
         if "n" in short or "--dry-run" in flags or not ("f" in short or "--force" in flags):
             return None
-        return "git clean", d, None, ("ignored" if {"x", "X"} & short else "untracked")
+        paths = [a for i, a in enumerate(rest) if not a.startswith("-") and not (i and rest[i - 1] in ("-e", "--exclude"))]
+        return "git clean", d, paths or None, ("ignored" if {"x", "X"} & short else "untracked")
     if sub == "stash" and rest[:1] in (["drop"], ["clear"]):
         return f"git stash {rest[0]}", d, None, "stash"
     return None
@@ -3113,11 +3114,26 @@ def _git_saves(cmd):
         return None
     sub, rest, d, _ = _git(cmd)
     if sub == "stash" and (not rest or rest[0] in ("push", "save") or rest[0].startswith("-")):
-        return d, any(a in ("-u", "--include-untracked", "-a", "--all") for a in rest)
-    if sub == "commit" and any(a in ("--all", "--amend") or (a.startswith("-") and not a.startswith("--") and "a" in a[1:])
+        args = rest[1:] if rest[:1] in (["push"], ["save"]) else rest
+        partial = any(a in ("--", "-p", "--patch", "-S", "--staged") for a in args) or rest[:1] != ["save"] and any(
+            not a.startswith("-") and not (i and args[i - 1] in ("-m", "--message")) for i, a in enumerate(args))
+        return None if partial else (d, any(a in ("-u", "--include-untracked", "-a", "--all") for a in args))
+    if sub == "commit" and any(a == "--all" or (a.startswith("-") and not a.startswith("--") and "a" in a[1:])
                                for a in rest):
         return d, False                               # commit -a takes every tracked change; a plain commit may not
     return None
+
+
+def _git_stages(cmd):
+    """-> (dir, "all" or "tracked") for `git add -A` / `git add -u` of the whole tree: a commit after it saves that."""
+    if cmd.name != "git":
+        return None
+    sub, rest, d, _ = _git(cmd)
+    if sub != "add" or any(not a.startswith("-") for a in rest):
+        return None
+    if "-A" in rest or "--all" in rest:
+        return d, "all"
+    return (d, "tracked") if "-u" in rest or "--update" in rest else None
 
 
 def _lost_work(what, d, paths, kind, ctx):
@@ -3184,9 +3200,17 @@ def _made_temp(path, command):
              "echo 'git reset --hard'"],
       host=True)
 def git_discard_work(cmds, ctx):
-    saved = {}                                        # dir -> the save also covers untracked files
+    saved, staged = {}, {}                            # dir -> the save also covers untracked files
     for c in cmds:
+        a = _git_stages(c)
+        if a:
+            staged[a[0]] = a[1]
+            continue
         s = _git_saves(c)
+        if not s and c.name == "git":
+            sub, rest, at, _ = _git(c)
+            if sub == "commit" and at in staged and "--" not in rest:
+                s = at, staged[at] == "all"
         if s:
             saved[s[0]] = saved.get(s[0], False) or s[1]
             continue
@@ -3200,6 +3224,8 @@ def git_discard_work(cmds, ctx):
             continue
         if _made_temp(d, _command_text(ctx)):
             continue
+        if paths and any("$" in p or "`" in p for p in paths):
+            paths = None                              # names only the shell knows: ask about the whole tree
         lost = _lost_work(what, _written_dir(d), paths, kind, ctx)
         if lost:
             return lost

@@ -498,6 +498,16 @@ class Release117(unittest.TestCase):
             self.assertEqual(lines, [" M f.txt"])
             self.assertFalse(os.path.exists(mark), "the guard ran the repository's filter")
 
+    def test_partial_saves_and_names_only_the_shell_knows(self):
+        for c in ("git commit --amend --no-edit && git reset --hard", "git stash push -- api/app.py && git reset --hard",
+                  "git checkout -- $(git diff --name-only)", "git diff --name-only | xargs git checkout --",
+                  'git diff --name-only | while read -r f; do git checkout -- "$f"; done'):
+            self.assertIn("git-discard-work", self.hit(c, "proj"), c)
+        for c in ("git add -A && git commit -qm wip && git reset --hard origin/main", "git clean -fd dist",
+                  "git stash push -m 'before reset' && git reset --hard"):
+            self.assertEqual(self.hit(c, "proj"), set(), c)
+        self.assertEqual(self.hit("git checkout -- $(git diff --name-only)", "clean"), set())
+
     # -- end of Release117
 
 
