@@ -1597,7 +1597,7 @@ def _remote_cmds(text, stdin=""):
 def _without_filter(c):
     """The arguments of jq / yq without the filter: `jq .env package.json` reads package.json, not a file called .env."""
     a = c.args
-    if c.name not in ("jq", "yq") or any(x.startswith("--from-file") or re.fullmatch(r"-[A-Za-z]*f", x) for x in a):
+    if c.name not in ("jq", "yq") or any(x.startswith("--from-file") or re.fullmatch(r"-[A-Za-z]*f[A-Za-z]*", x) for x in a):
         return a                                      # the filter comes from a file: every operand is read
     operands, i = [], 0
     while i < len(a):
@@ -1614,6 +1614,8 @@ def _without_filter(c):
         operands = operands[1:]
     fed = c.piped_from is not None or c.heredocs or any(op in ("<", "<<<") for op, _ in c.redirs)
     if not operands or c.name == "yq" and len(operands) == 1 and not fed:     # `yq .env` alone prints that file
+        return a
+    if c.name == "yq" and exists(path_of(a[operands[0]], c)):
         return a
     return a[:operands[0]] + a[operands[0] + 1:]
 
@@ -3037,7 +3039,7 @@ ALWAYS_SET = {"HOME", "PWD", "USER", "LOGNAME", "UID", "EUID", "HOSTNAME", "SHEL
 
 #: the shell stops at an unset variable, or takes its variables from a text the guard cannot read. Only as a command
 #: of its own, and only before the `rm`
-_UNSET_IS_SAFE = re.compile(r"(?:^|[;&|({\n]|\bthen|\bdo)\s*(?:set\s+(?:-[a-zA-Z]+\s+)*-(?:[a-zA-Z]*u[a-zA-Z]*(?![\w-])|"
+_UNSET_IS_SAFE = re.compile(r"(?:^|[;&|{\n]|\bthen|\bdo)\s*(?:set\s+(?:-[a-zA-Z]+\s+)*-(?:[a-zA-Z]*u[a-zA-Z]*(?![\w-])|"
                             r"[a-zA-Z]*o\s+nounset)|(?:source|\.|eval)\s)")
 
 
@@ -3046,9 +3048,10 @@ def _binds(name, command):
     (`mkdir -p out` for $out) is not that."""
     n = re.escape(name)
     test = r"\[\[?\s+-%s\s+\"?\$\{?" + n + r"\}?\"?\s+\]\]?\s*&&"
+    gated = r"(?=[^;|\n]*\brm\b)"                  # `[ -n "$X" ] && echo ok; rm` gates nothing
     return re.search(r"(?<![\w$])" + n + r"\+?=|\$\{" + n + r"(?::?\?|:?=)"
                      r"|\b(?:for|select)\s+" + n + r"\b|\b(?:read|mapfile|readarray|getopts)\b[^;&|\n]*(?<![\w$])" + n + r"\b"
-                     r"|\bprintf\s+-v\s+" + n + r"\b|" + test % "[nd]" + "|" + test % "z" + r"\s*(?:exit|return)\b", command)
+                     r"|\bprintf\s+-v\s+" + n + r"\b|" + test % "[nd]" + gated + "|" + test % "z" + r"\s*(?:exit|return)\b", command)
 
 
 def _without_empty_vars(word, ctx):
@@ -3168,7 +3171,7 @@ def _git_saves(cmd):
     if sub == "stash" and (not rest or rest[0] in ("push", "save") or rest[0].startswith("-")):
         args = rest[1:] if rest[:1] in (["push"], ["save"]) else rest
         partial = any(a in ("--", "-p", "--patch", "-S", "--staged") for a in args) or rest[:1] != ["save"] and any(
-            not a.startswith("-") and not (i and args[i - 1] in ("-m", "--message")) for i, a in enumerate(args))
+            not a.startswith("-") and not (i and re.fullmatch(r"-[a-zA-Z]*m|--message", args[i - 1])) for i, a in enumerate(args))
         return None if partial else (d, any(a in ("-u", "--include-untracked", "-a", "--all") for a in args))
     if sub == "commit" and any(a == "--all" or (a.startswith("-") and not a.startswith("--") and "a" in a[1:])
                                for a in rest):
@@ -3227,7 +3230,15 @@ def _written_dir(d):
 
 def _made_temp(path, command):
     """`T=$(mktemp -d); ... cd "$T"`: an unexpanded path on a line that makes its own temporary directory is that one."""
-    return ("$" in path or "`" in path) and bool(re.search(r"(?:\$\(|`)\s*mktemp\b", command))
+    if not ("$" in path or "`" in path):
+        return False
+    ran = re.findall(r"(?:\$\((?!\()|`)\s*([^\s)`]+)", command)
+    if "mktemp" not in ran:
+        return False
+    names = re.findall(r"\$\{?([A-Za-z_]\w*)", path)
+    if names:
+        return all(re.search(r"\b" + n + r"=[\"']?(?:\$\(|`)\s*mktemp\b", command) for n in names)
+    return all(x == "mktemp" for x in ran)
 
 
 @rule("git-discard-work", "ask",
@@ -3878,14 +3889,14 @@ _NOT_A_VALUE = ("_FILE", "_PATH", "_DIR", "_NAME", "_ID", "_TTL", "_EXPIRY", "_E
 #: `{ ...; } > f`, `( ... ) | prog`, `for ... done >> f`: the parser hands the redirection to the closing word, not to
 #: the echo inside
 _GROUP_OUT = re.compile(r"(?s)(?:^|[;&|\n])\s*(?:\{\s(.*?)[;\n]\s*\}|\(([^()]*)\)|(?:for|while|until)\b(.*?)\bdone\b)\s*"
-                        r"(?:>>?(?!\s*(?:&|/dev/(?:stdout|stderr|tty)))|\|(?!\|)(?!\s*(?:cat|head|tail|sort|tee|less|more|"
-                        r"nl|uniq|column)\b))")
+                        r"(?:>>?(?!\s*(?:&|/dev/(?:stdout|stderr|tty)))|\|(?!\|)(?!\s*(?:sudo\s+)?(?:cat|head|tail|sort|tee|"
+                        r"less|more|nl|uniq|column|grep|egrep|fgrep|rg)\b))")
 
 
 def _group_hides(name, command):
     """Every `$name` of the command sits in a group whose output goes to a file or another program."""
     wanted = re.compile(r"\$\{?" + re.escape(name) + r"(?![A-Za-z0-9_])")
-    inside = sum(len(wanted.findall("".join(g or "" for g in m.groups()))) for m in _GROUP_OUT.finditer(command[:20000]))
+    inside = sum(len(wanted.findall("".join(g or "" for g in m.groups()))) for m in _GROUP_OUT.finditer(command[:8000]))   # longer: judged
     return inside > 0 and inside == len(wanted.findall(command))
 
 
