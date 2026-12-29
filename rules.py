@@ -1942,7 +1942,8 @@ def _formats_json(c):
     a, i = c.args, 0
     while i < len(a) and a[i] in ("-I", "-S", "-B", "-E", "-u"):
         i += 1
-    return a[i:i + 2] == ["-m", "json.tool"] or a[i:i + 1] == ["-mjson.tool"]
+    rest = a[i + 2:] if a[i:i + 2] == ["-m", "json.tool"] else a[i + 1:] if a[i:i + 1] == ["-mjson.tool"] else None
+    return rest is not None and all(x.startswith("--") for x in rest)        # an operand names a file to read or WRITE
 
 
 @rule("pipe-to-shell", "deny",

