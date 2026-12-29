@@ -288,6 +288,12 @@ class Review117(unittest.TestCase):
             'L=$(mktemp); rm -rf "$1/.git"',), (
             'T=$(mktemp -d); rm -rf "$T/.git"',), cwd='proj')
 
+    def test_nested_loops_are_read_in_every_combination(self):
+        self.rows('git-discard-work', (
+            'for p in . nothing; do for r in clean proj; do git -C $p/$r reset --hard; done; done',
+            'for p in nothing .; do for r in proj clean; do cd $p/$r && git clean -fd; cd -; done; done',), (
+            'for p in . nothing; do for r in clean clean; do git -C $p/$r reset --hard; done; done',), cwd='')
+
     # -- end of Review117
 
 

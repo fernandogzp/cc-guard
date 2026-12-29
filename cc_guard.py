@@ -909,7 +909,7 @@ _LIST_BUDGET = 4096                     # words that long `for` lists may add to
 _LIST = {"left": _LIST_BUDGET, "over": False}
 # `for r in a b; do git -C $r reset --hard; done`: a list bound to $r gives `git -C a b reset` and `cd a b`, so only the
 # first directory (or none) is judged. evaluate() therefore reads such a command once more per value, with $r bound to it.
-_PICK = {"at": None, "most": 1}
+_PICK = {"at": None, "most": 1, "all": 1, "loops": 0, "step": 1}
 _PICK_MAX = 16
 _MOVES = re.compile(r"(?<![\w./-])(?:cd|pushd|git)(?![\w-])")
 
@@ -1434,8 +1434,14 @@ def parse(command: str, cwd: str, vars_=None, depth=0, bodies=None):
                     vars_[words[1]] = _SeqValues(vals) if seq else vals             # the body's "$d" then stands for every value
                     if len(vals) > 1 and _MOVES.search(command):
                         _PICK["most"] = max(_PICK["most"], len(vals))
-                        if _PICK["at"] is not None:
-                            vars_[words[1]] = vals[_PICK["at"] % len(vals)]
+                        _PICK["all"] = min(_PICK["all"] * len(vals), 10_000)
+                        _PICK["loops"] += 1
+                        at = _PICK["at"]
+                        if isinstance(at, int):                     # every loop on its k-th value
+                            vars_[words[1]] = vals[at % len(vals)]
+                        elif at is not None:                        # ("all", k): the k-th combination, for nested loops
+                            vars_[words[1]] = vals[at[1] // _PICK["step"] % len(vals)]
+                            _PICK["step"] *= len(vals)
             words = []
         if words and words[0] == "case":
             in_case[0], in_case[1] = in_case[0] + 1, True
@@ -1989,7 +1995,7 @@ def evaluate(ctx: Ctx, rules=None, disabled=None, strict=None):
             ctx.tool_input = dict(ctx.tool_input, command=command)      # rules that read the raw text see what bash runs
         def read(mask_off, legacy=False, pick=None):
             _MASK["skipped"], _MASK["off"], _LEGACY["on"] = 0, mask_off, legacy
-            _PICK["at"] = pick
+            _PICK["at"], _PICK["step"] = pick, 1
             try:
                 return parse(command, ctx.cwd)
             except Exception as e:                       # RecursionError on absurd nesting: unreadable is "ask", not a pass
@@ -2002,7 +2008,7 @@ def evaluate(ctx: Ctx, rules=None, disabled=None, strict=None):
                 _PICK["at"] = None
 
         _LEGACY["used"] = 0
-        _PICK["most"] = 1
+        _PICK["most"], _PICK["all"], _PICK["loops"] = 1, 1, 0
         readings = [(read(False), False)]
         skipped = _MASK["skipped"]
         if skipped:
@@ -2014,9 +2020,12 @@ def evaluate(ctx: Ctx, rules=None, disabled=None, strict=None):
             readings.append((read(False, True), True))
             if skipped:
                 readings.append((read(True, True), True))
-        most = _PICK["most"]
+        most, every, loops = _PICK["most"], _PICK["all"], _PICK["loops"]
         if most > 1:                                 # one reading per loop value: what bash runs on that turn
-            readings += [(read(False, pick=k), False) for k in range(min(most, _PICK_MAX))]
+            picks = list(range(min(most, _PICK_MAX)))
+            if loops > 1:                            # nested loops: the combinations the line above does not pair
+                picks += [("all", k) for k in range(min(every, _PICK_MAX))]
+            readings += [(read(False, pick=k), False) for k in picks]
         seen = set()
         for cmds, legacy, *as_written in readings:        # the loop also reaches the entries it appends
             _LEGACY["on"] = legacy                   # rules call stdin_text() and tokenize() while they judge
