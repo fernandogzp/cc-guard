@@ -3037,21 +3037,149 @@ ALWAYS_SET = {"HOME", "PWD", "USER", "LOGNAME", "UID", "EUID", "HOSTNAME", "SHEL
               "BASHPID", "PPID"}
 
 
-#: the shell stops at an unset variable, or takes its variables from a text the guard cannot read. Only as a command
-#: of its own, and only before the `rm`
-_UNSET_IS_SAFE = re.compile(r"(?:^|[;&|{\n]|\bthen|\bdo)\s*(?:set\s+(?:-[a-zA-Z]+\s+)*-(?:[a-zA-Z]*u[a-zA-Z]*(?![\w-])|"
-                            r"[a-zA-Z]*o\s+nounset)|(?:source|\.|eval)\s)")
+_SCAN = re.compile(r"""(?P<sq>'[^']*')|(?P<dq>"(?:\\.|[^"\\])*")|(?P<comment>(?<![^\s;&|(])\#[^\n]*)"""
+                   r"""|(?P<plain>\\.|\$\{[^}\n]*\}|\d*>&\d?|&>>?)|(?P<op>\$\(|&&|\|\||;;|\|&|[;\n|&()]"""
+                   r"""|(?<![^\s;&|(])\{(?=\s)|(?<![^\s;])\}(?![^\s;&|)<>]))|(?P<other>[^'"\\$&>\#;\n|(){}\d]+|.)""", re.S)
+_SET_U = re.compile(r"set\s+(?:-[a-zA-Z]+\s+)*-(?:[a-zA-Z]*u[a-zA-Z]*(?![\w-])|[a-zA-Z]*o\s+nounset)")
+_HEREDOC = re.compile(r"<<(-?)[ \t]*(['\"]?)([A-Za-z_]\w*)\2")
+
+
+def _rm_guards(command, name, scope=False, chain=False, depth=0):
+    """For every simple command of the text that removes something named with $name: is it guarded? A guard is `set -u`,
+    `source` / `eval` before it in the same or an enclosing subshell, or a test of "$name" that this command depends on
+    (`&&`, `if ... then`, `|| exit`). A test elsewhere on the line guards nothing."""
+    if depth > 3 or len(command) > 20000:
+        return [False]
+    found, bodies, lines, kept, i = [], [], command.split("\n"), [], 0
+    while i < len(lines):                              # a heredoc body is a scope of its own
+        kept.append(lines[i])
+        tags = _HEREDOC.findall(lines[i])
+        i += 1
+        for dash, _, tag in tags:
+            body = []
+            while i < len(lines) and (lines[i].lstrip("\t") if dash else lines[i]) != tag:
+                body.append(lines[i])
+                i += 1
+            i += 1
+            bodies.append("\n".join(body))
+    n = re.escape(name)
+    value = r"(?:\"\$\{?%s\}?\")" % n               # unquoted, `[ -n $X ]` is true when X is empty
+    test = re.compile(r"(?:(?:\[|test)\s+-([ndz])\s+%s|\[\[\s+-([ndz])\s+\"?\$\{?%s\}?\"?)(?:\s+\]\]?)?\s*$" % (value, n))
+    uses = re.compile(r"\$\{?%s(?![A-Za-z0-9_])" % n)
+    words, texts, cond = [], [], False                # cond: between `if` / `while` and its `then` / `do`
+    stack, pending, zexit = [], None, False           # groups: (kind, scope, chain before, leaves-when-empty, chain inside)
+
+    def end(op):
+        nonlocal words, texts, scope, chain, pending, zexit, cond
+        text = "".join(words).strip()
+        words = []
+        quoted, texts = texts, []
+        head = re.match(r"(?:(then|do|else|elif|fi|done|if|while|until|!)(?![\w-])\s*)*", text)
+        keys = head.group(0).split()
+        text = text[head.end():]
+        for k in keys:
+            if k in ("then", "do"):
+                stack.append(("block", None, chain, pending == "z", chain or pending == "n"))
+                chain = stack[-1][4]
+                pending, cond = None, False
+            elif k == "else" and stack:
+                chain = stack[-1][2]
+                stack[-1] = stack[-1][:4] + (chain,)
+            elif k in ("fi", "done", "elif") and stack and stack[-1][0] == "block":
+                _, _, chain, leaves, _ = stack.pop()
+                if leaves and zexit:
+                    scope, zexit = True, False
+        base = stack[-1][4] if stack else chain_in
+        if not text:
+            return
+        shell = re.match(r"(?:sudo\s+)?(?:(?:ba|z|da)?sh)\s+((?:-[a-zA-Z]+\s+)*-[a-zA-Z]*c)\b|eval\b", text)
+        bare, here = text, text                        # without its quoted words; without a script judged by itself below
+        for k, q in enumerate(quoted):
+            bare = bare.replace(q, " ")
+            here = here.replace(q, " ") if shell and k == 0 else here
+        if re.search(r"(?:^|[\s/])rm\s", bare) and uses.search(here):
+            found.append(scope or chain)
+        if shell and quoted:
+            inner, own = quoted[0], quoted[0][0] == "'" and not text.startswith("eval")
+            found.extend(_rm_guards(inner[1:-1], name, "u" in (shell.group(1) or "") or not own and scope,
+                                    not own and chain, depth + 1))
+        t = test.match(text)
+        kind = None if "!" in keys or not t else "z" if "z" in (t.group(1), t.group(2)) else "n"
+        leaves = bool(re.match(r"(?:exit|return)\b", text))
+        if (_SET_U.match(text) or re.match(r"(?:source|\.|eval)\s", text)) and op not in ("|", "|&", "&"):
+            scope = True
+        elif re.match(r"set\s+(?:-[a-zA-Z]+\s+)*\+(?:[a-zA-Z]*u|[a-zA-Z]*o\s+nounset)", text):
+            scope = False
+        if leaves:
+            if pending in ("z", "leave"):
+                scope = True
+            elif any(g[3] for g in stack):
+                zexit = True
+        if keys[-1:] in (["if"], ["elif"], ["while"]):
+            cond, pending = True, None
+        if cond:                                       # every part joined by `&&` holds in the block; `||` voids it
+            pending = "no" if op == "||" or pending == "no" else pending or kind
+            return
+        if op == "&&":
+            if kind == "n":
+                chain = True
+            pending = "z" if kind == "z" else "leave" if pending == "z" and leaves else None
+            if kind == "z":
+                pending = "z"
+        elif op == "||":
+            chain = base or kind == "z"                # `[ -z "$X" ] || rm` runs only when X is set
+            pending = "leave" if kind == "n" else None
+        else:
+            chain, pending = base, None
+
+    chain_in = chain
+    for line_part in ["\n".join(kept)]:
+        for m in _SCAN.finditer(line_part):
+            part, tok = m.lastgroup, m.group(0)
+            if part in ("sq", "dq"):
+                texts.append(tok)
+                words.append(tok)
+            elif part == "comment":
+                continue
+            elif part != "op":
+                words.append(tok)
+            elif tok in ("(", "$(", "{"):
+                leaving = pending == "z"               # `[ -z "$X" ] && { ...; exit 1; }`
+                held = chain
+                if words and "".join(words).strip():
+                    end(";")
+                    chain = held
+                stack.append(("brace" if tok == "{" else "sub", scope, chain, leaving, chain))
+                pending = None
+            elif tok in (")", "}"):
+                end(";")
+                if stack:
+                    kind_, outer, chain, leaving, _ = stack.pop()
+                    if kind_ == "sub":
+                        scope = outer                  # what a subshell sets ends with it
+                    elif leaving and zexit:
+                        scope, zexit = True, False
+            else:
+                end(tok)
+        end(";")
+    for body in bodies:
+        found.extend(_rm_guards(body, name, False, False, depth + 1))
+    return found
+
+
+def _guarded(name, command):
+    """Every removal that names $name is guarded; none found means not guarded."""
+    found = _rm_guards(command, name)
+    return bool(found) and all(found)
 
 
 def _binds(name, command):
     """The command itself gives `name` a value, or stops unless it has one. A bare word that only equals the name
     (`mkdir -p out` for $out) is not that."""
     n = re.escape(name)
-    test = r"\[\[?\s+-%s\s+\"?\$\{?" + n + r"\}?\"?\s+\]\]?\s*&&"
-    gated = r"(?=[^;|\n]*\brm\b)"                  # `[ -n "$X" ] && echo ok; rm` gates nothing
     return re.search(r"(?<![\w$])" + n + r"\+?=|\$\{" + n + r"(?::?\?|:?=)"
                      r"|\b(?:for|select)\s+" + n + r"\b|\b(?:read|mapfile|readarray|getopts)\b[^;&|\n]*(?<![\w$])" + n + r"\b"
-                     r"|\bprintf\s+-v\s+" + n + r"\b|" + test % "[nd]" + gated + "|" + test % "z" + r"\s*(?:exit|return)\b", command)
+                     r"|\bprintf\s+-v\s+" + n + r"\b", command)
 
 
 def _without_empty_vars(word, ctx):
@@ -3062,7 +3190,7 @@ def _without_empty_vars(word, ctx):
     def sub(m):
         nonlocal opaque
         name = m.group(1) or m.group(2)
-        if name in ALWAYS_SET or ctx.env(name) or _binds(name, command):
+        if name in ALWAYS_SET or ctx.env(name) or _binds(name, command) or _guarded(name, command):
             opaque = True
             return ""
         names.append(name)
@@ -3103,10 +3231,6 @@ def rm_empty_var(cmd, ctx):
         return False
     short, long_ = _flags(cmd)
     if not ({"r", "R"} & short or "--recursive" in long_):
-        return False
-    command = _command_text(ctx)
-    first = re.search(r"\brm\s", command)
-    if _UNSET_IS_SAFE.search(command[:first.start()] if first else ""):
         return False
     for w in _positionals(cmd):
         text, names = _without_empty_vars(w, ctx)

@@ -147,6 +147,21 @@ class Review117(unittest.TestCase):
             for c in ("git stash -a && git clean -fdx", "git add -A && git commit -m wip && git clean -fd"):
                 self.assertNotIn("git-discard-work", self.hit(c, d, repos=True), c)
 
+    def test_set_u_protects_only_where_it_is_still_on(self):
+        self.rows('rm-empty-var', (
+            'cat > build.sh <<\'EOF\'\nset -euo pipefail\nmake\nEOF\nrm -rf "$OUT/"*',
+            'bash -c \'cd x; set -u; make\'; rm -rf "$OUT/"*',
+            'ssh host \'cd x; set -eu; make\'; rm -rf "$OUT/"*',
+            'echo \'a; set -u\'; rm -rf "$OUT/"*',
+            '(cd a; set -u; make); rm -rf "$OUT/"*',
+            'set -euo pipefail; set +u; rm -rf "$OUT/"*',
+            'set -u; set +o nounset; rm -rf "$OUT/"*',
+            'rm -f a; set +u; rm -rf "$OUT/"*',), (
+            'set -u; rm -rf "$OUT/"*',
+            'set -euo pipefail\nrm -rf "$OUT/"*',
+            'set -o nounset; rm -rf "$OUT/"*',
+            'set -Eeuo pipefail; rm -rf "$OUT/"*',), cwd='')
+
     # -- end of Review117
 
 
