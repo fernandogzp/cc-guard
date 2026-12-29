@@ -168,7 +168,7 @@ must not:
 
 ```
 $ python3 cc_guard.py test
-cc-guard test: 1328/1328 examples ok, 57 rules, 0 failure(s)
+cc-guard test: 1366/1366 examples ok, 57 rules, 0 failure(s)
 ```
 
 The unit tests cover the hook's input and output, the parser, the config, rules of your own, a real
@@ -177,10 +177,10 @@ git repository for the work-tree probe, and the two companions:
 ```
 $ python3 -m unittest -q test_cc_guard
 ----------------------------------------------------------------------
-Ran 108 tests in 98.268s
+Ran 129 tests in 46.000s
 
 OK
-cc-guard test: 1328/1328 examples ok, 57 rules, 0 failure(s)
+cc-guard test: 1366/1366 examples ok, 57 rules, 0 failure(s)
 ```
 
 `check` shows what the hook would say about one command. A denied or asked command exits with code 3:
@@ -233,7 +233,7 @@ Every decision is logged by rule id. The command itself is not logged, only a ha
 
 ```
 $ python3 cc_guard.py status
-cc-guard 1.1.6, last 1 day(s): on; 57 rules (0 off, 1 changed); hook errors (failed open): 0
+cc-guard 1.1.7, last 1 day(s): on; 57 rules (0 off, 1 changed); hook errors (failed open): 0
       1  deny  attended   pkill-pgrep-f
 ```
 
@@ -272,8 +272,8 @@ This run used a throwaway home directory, to show what it does:
 $ HOME=/tmp/ccg-demo/fake-home ./install.sh
 
 OK
-cc-guard test: 1328/1328 examples ok, 57 rules, 0 failure(s)
-cc-guard test: 1328/1328 examples ok, 57 rules, 0 failure(s)
+cc-guard test: 1366/1366 examples ok, 57 rules, 0 failure(s)
+cc-guard test: 1366/1366 examples ok, 57 rules, 0 failure(s)
 installed b212aa1 2026-12-07T16:12:43Z -> /tmp/ccg-demo/fake-home/.local/lib/cc-guard
 $ ls /tmp/ccg-demo/fake-home/.local/lib/cc-guard /tmp/ccg-demo/fake-home/.local/bin
 /tmp/ccg-demo/fake-home/.local/bin:
@@ -549,7 +549,8 @@ that are not in the hook matcher. Paths inside `docker exec` are judged as if th
 Probes: a few rules look at the machine before they answer (`git status` for `git-discard-work`, the
 current branch for `push-default-branch`, `systemctl is-enabled`, the process list). Each one is limited
 to 2 or 3 seconds, git is asked without taking locks, and when git does not answer in time the verdict
-says so instead of guessing.
+says so instead of guessing. `git status` runs with the filters the repository's own config names switched off,
+so that looking at a repository runs none of its commands, and it does not look inside submodules.
 
 ## What it runs, reads and sends
 
@@ -557,7 +558,7 @@ It sends nothing and fetches nothing: there is no network code in it.
 
 - **Runs:** `python3` on its own files (`hook.py`, `cc_guard.py`, `rules.py`, `nudge.py`, `cc_task.py`) for each matched
   tool call. Four read-only programs, each only when a rule needs it and with a 2 or 3 second limit:
-  `git status` / `git symbolic-ref` / `git stash list` in the repository a git command names, `systemctl is-enabled`,
+  `git status` / `git config` / `git symbolic-ref` / `git stash list` in the repository a git command names, `systemctl is-enabled`,
   `apt-mark showhold`, and `ps` on machines without `/proc`. `cc-task verify` runs the verify command you gave it.
   Your own files in `~/.config/cc-guard/rules.d/` run too, if you put any there.
 - **Reads:** the tool call Claude Code passes on stdin; `~/.config/cc-guard/` (config, switches, your rules); the

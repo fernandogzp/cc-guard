@@ -1,5 +1,37 @@
 # Changelog
 
+## 1.1.7
+
+### Fixed
+
+- A loop over several values was judged once, with the values side by side, so `git -C $r reset --hard` read the second
+  value as the git command and `cd $d` only went to the first. When the line has `cd`, `pushd` or `git`, it is now also
+  judged once for each value, up to 16. Later values, and a glob such as `for r in */`, are still not looked at.
+- `git-discard-work` asked git about a directory only the shell knows (`cd "$(git rev-parse --show-toplevel)"`,
+  `git -C "$REPO"`), got "not a work tree" and passed. It now looks at the path up to the first such piece. A directory
+  the same line makes with `mktemp` is left alone.
+- `git-discard-work` now sees `git checkout <commit> <paths>` (`git checkout HEAD .`), `git checkout -- $(...)` and
+  `... | xargs git checkout --`.
+- `git commit --amend` without `-a` and `git stash push <path>` no longer count as saving the work.
+  `git add -A && git commit` now does, and `git clean <path>` is judged by what is under that path.
+- `${VAR:?}` and `${VAR?}` are read as the variable. `rm -rf "${HOME:?}/.ssh"` passed.
+- `rm-empty-var` took any word equal to the variable's name as setting it, so `rm -rf "$out/"* && mkdir -p out` passed.
+  Only an assignment, `for`, `read` and the like count now. `set -u`, `source` or `eval` before the `rm`, and
+  `[ -n "$out" ] &&` in front of it, pass.
+- The git probe ran the clean filters named in the repository's own config. They are now switched off for the probe,
+  submodules are not entered, and new directories are no longer walked file by file.
+- `killall -s KILL node` and `killall my-app node` passed: `killall` was read with `pkill`'s options, and only the first
+  name counted.
+- `sql-destroy` reads a script piped from `cat` or given as `psql -qf`; `delete-git-dir` sees `rm -rf .git/*`.
+
+### False alarms
+
+- `print-secret-env`: an `echo` inside `{ ...; } > file` or `( ... ) | program` prints nothing.
+- `pipe-to-shell`: `curl ... | python3 -m json.tool` reads the download as data.
+- `print-secrets`: the filter of `jq` or `yq` is not a file (`jq .env package.json`).
+- `test-pipe-then-commit`: `uv add`, `pnpm why` and `remove` run no tests.
+- `no-verify`: `git commit -uno` is the untracked files mode, not `-n`.
+
 ## 1.1.6
 
 ### Fixed
