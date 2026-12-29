@@ -1594,6 +1594,30 @@ def _remote_cmds(text, stdin=""):
     return cmds
 
 
+def _without_filter(c):
+    """The arguments of jq / yq without the filter: `jq .env package.json` reads package.json, not a file called .env."""
+    a = c.args
+    if c.name not in ("jq", "yq") or any(x.startswith("--from-file") or re.fullmatch(r"-[A-Za-z]*f", x) for x in a):
+        return a                                      # the filter comes from a file: every operand is read
+    operands, i = [], 0
+    while i < len(a):
+        if a[i] in ("--arg", "--argjson", "--slurpfile", "--rawfile"):
+            i += 3
+            continue
+        if a[i] in ("--indent", "-L"):
+            i += 2
+            continue
+        if not a[i].startswith("-"):
+            operands.append(i)
+        i += 1
+    if c.name == "yq" and operands and a[operands[0]] in ("e", "ea", "eval", "eval-all"):
+        operands = operands[1:]
+    fed = c.piped_from is not None or c.heredocs or any(op in ("<", "<<<") for op, _ in c.redirs)
+    if not operands or c.name == "yq" and len(operands) == 1 and not fed:     # `yq .env` alone prints that file
+        return a
+    return a[:operands[0]] + a[operands[0] + 1:]
+
+
 @rule("print-secrets", "deny",
       "this prints a secret into the conversation transcript, which is stored on disk and sent to the model provider",
       "read it in-process: `source file` then use the variable, or python reading the file; never print it. "
@@ -1650,6 +1674,9 @@ def print_secrets(cmd, ctx):
     if n in READERS:
         if n == "sed" and any(a.startswith("-i") or a == "--in-place" for a in cmd.args):
             return False
+        if n in ("jq", "yq"):
+            cmd = copy.copy(cmd)
+            cmd.argv = [cmd.argv[0], *_without_filter(cmd)]
         for p in _positionals(cmd, with_value=("-n", "-e", "-f", "-c", "-s", "-d", "-k", "-t", "-F", "-v")):
             hit = secret(path_of(p, cmd))
             if hit:

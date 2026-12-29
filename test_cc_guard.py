@@ -522,6 +522,11 @@ class Release117(unittest.TestCase):
                   "yq .env", "yq e .env", "cat a.json | jq . .env"):
             self.assertIn("print-secrets", self.hit(c), c)
 
+    def test_a_jq_filter_is_not_a_file(self):
+        for c in ("kubectl get pod web-0 -o json | jq '.spec.containers[0].env'", "jq .env package.json",
+                  "yq '.jobs.build.env' ci.yml", "jq -r --arg k v .env package.json", "cat ci.yml | yq .env"):
+            self.assertNotIn("print-secrets", self.hit(c), c)
+
     # -- end of Release117
 
 
