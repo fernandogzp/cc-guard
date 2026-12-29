@@ -3368,6 +3368,31 @@ def _git_stages(cmd):
     return (d, "tracked") if "u" in letters or "--update" in rest else None
 
 
+def _reaches_submodules(cmd, command, d, ctx):
+    """Would this discard go into submodules too? Plain `git reset --hard` leaves their files alone."""
+    if "--recurse-submodules" in cmd.args or "submodule.recurse=true" in _git(cmd)[3]:
+        return True
+    if re.search(r"\bsubmodule\s+(?:--quiet\s+)?(?:update|foreach|deinit)\b", command):
+        return True
+    return ctx.git(d, "config", "--get", "submodule.recurse") == ["true"]
+
+
+def _lost_in_submodules(what, d, ctx, depth=0):
+    """Each submodule is asked on its own, so that its own filters are blanked like any repository's."""
+    top = ctx.git(d, "rev-parse", "--show-toplevel")
+    if depth > 1 or not isinstance(top, list) or not top:
+        return None
+    listed = ctx.git(top[0], "config", "-f", ".gitmodules", "--get-regexp", r"^submodule\..*\.path$")
+    for line in (listed if isinstance(listed, list) else [])[:16]:
+        at = os.path.join(top[0], line.split(" ", 1)[-1])
+        if not os.path.exists(os.path.join(at, ".git")):
+            continue                                  # not checked out: git would answer for the outer repository
+        lost = _lost_work(what, at, None, "tracked", ctx) or _lost_in_submodules(what, at, ctx, depth + 1)
+        if lost:
+            return lost
+    return None
+
+
 def _lost_work(what, d, paths, kind, ctx):
     """-> detail string when the probe finds work the command would destroy, else None."""
     if kind == "stash":
@@ -3473,6 +3498,8 @@ def git_discard_work(cmds, ctx):
         if paths and any("$" in p or "`" in p for p in paths):
             paths = None                              # names only the shell knows: ask about the whole tree
         lost = _lost_work(what, _written_dir(d), paths, kind, ctx)
+        if not lost and kind == "tracked" and _reaches_submodules(c, ctx.tool_input.get("command") or "", _written_dir(d), ctx):
+            lost = _lost_in_submodules(what, _written_dir(d), ctx)
         if lost:
             return lost
     return False

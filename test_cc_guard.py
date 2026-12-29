@@ -262,6 +262,23 @@ class Review117(unittest.TestCase):
             'if true; then echo "$API_TOKEN"; fi > x',
             '( cd /tmp && echo "$API_TOKEN" ) > x',), cwd='')
 
+    def test_a_command_that_reaches_into_submodules_is_probed_there(self):
+        with tempfile.TemporaryDirectory(dir=HERE) as top:
+            source, d = os.path.join(top, "source"), os.path.join(top, "super")
+            self.repo(source)
+            git, put = self.repo(d)
+            git("submodule", "add", "-q", source, "sub")
+            git("commit", "-qm", "sub")
+            put(os.path.join("sub", "app.py"), "a = 99\n")
+            for c in ("git reset --hard --recurse-submodules", "git checkout -f --recurse-submodules main",
+                      "git switch -f --recurse-submodules main", "git restore --recurse-submodules .",
+                      "git -c submodule.recurse=true reset --hard",
+                      "git reset --hard && git submodule update --init --recursive --force"):
+                self.assertIn("git-discard-work", self.hit(c, d, repos=True), c)
+            self.assertNotIn("git-discard-work", self.hit("git reset --hard", d, repos=True))
+            git("config", "submodule.recurse", "true")
+            self.assertIn("git-discard-work", self.hit("git reset --hard", d, repos=True))
+
     # -- end of Review117
 
 
