@@ -230,6 +230,38 @@ class Review117(unittest.TestCase):
             'git clean -nfde .env',
             'git clean -fd -- src',), cwd='proj')
 
+    def test_a_group_hides_only_what_is_inside_it(self):
+        self.rows('print-secret-env', (
+            'for i in 1 2; do sleep 1; done; echo "$API_TOKEN"; for f in a b; do echo $f; done > list.txt',
+            '{ date; }\necho "$API_TOKEN"\n{ uptime; } > log',
+            'echo "$API_TOKEN"; echo "; for x in y; do z; done > q"',
+            '{ echo "T=$API_TOKEN" >&2; date; } > log',
+            '{ echo "T=$API_TOKEN" | tee /dev/stderr; } > log',
+            'for i in 1 2; do echo "$API_TOKEN" >&2; echo $i; done > list',
+            '{ echo "$API_TOKEN"; } > >(tee log)',
+            '{ echo "$API_TOKEN"; } > /proc/self/fd/1',
+            '{ echo "$API_TOKEN"; } > /dev/fd/2',
+            '{ echo "$API_TOKEN"; } > "/dev/stderr"',
+            '{ echo "$API_TOKEN"; } 2> err',
+            '{ echo "$API_TOKEN"; } | grep x',
+            '{ echo "$API_TOKEN"; } | tr a b | cat',
+            '{ echo "$API_TOKEN"; } | while read l; do echo "$l"; done',
+            '{ echo "$API_TOKEN"; } | jq -R .',
+            '{ echo "$API_TOKEN"; } |& cat',
+            '{ echo "$API_TOKEN"; } >&2',
+            '{ echo "$API_TOKEN"; } | sudo tee notes.txt',
+            '( echo "$API_TOKEN" ) | sed s/x/y/',
+            '( echo "$API_TOKEN" ) | bat',
+            '( echo "$API_TOKEN" ) | xargs echo',), (
+            '{ echo "TOKEN=$API_TOKEN"; echo "MODE=ci"; } > .env.local',
+            '(echo "$API_TOKEN") | docker login -u me --password-stdin',
+            '{ echo "$API_TOKEN"; } | wc -c',
+            '{ echo "$API_TOKEN"; } | grep -q x',
+            '{ echo "$API_TOKEN"; } | base64 | docker login -u me --password-stdin',
+            'for f in a b; do echo "$API_TOKEN"; done >> notes.txt',
+            'if true; then echo "$API_TOKEN"; fi > x',
+            '( cd /tmp && echo "$API_TOKEN" ) > x',), cwd='')
+
     # -- end of Review117
 
 

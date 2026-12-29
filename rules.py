@@ -21,7 +21,7 @@ import functools
 import os
 import re
 
-from cc_guard import HOME, parse, _take_opts, path_of, relation, forms, realpath, _abspath, is_glob, glob_match, isdir, isfile, exists, strip_heredocs, _LEGACY
+from cc_guard import HOME, parse, _take_opts, path_of, relation, forms, realpath, _abspath, is_glob, glob_match, isdir, isfile, exists, strip_heredocs, _LEGACY, tokenize, unbrace
 
 RULES = []
 
@@ -4069,18 +4069,126 @@ _NOT_A_VALUE = ("_FILE", "_PATH", "_DIR", "_NAME", "_ID", "_TTL", "_EXPIRY", "_E
                 "_URL", "_URI", "_LIMIT", "_MAX", "_MIN", "_TIMEOUT", "_TYPE", "_PREFIX", "_ENABLED")
 
 
-#: `{ ...; } > f`, `( ... ) | prog`, `for ... done >> f`: the parser hands the redirection to the closing word, not to
-#: the echo inside
-_GROUP_OUT = re.compile(r"(?s)(?:^|[;&|\n])\s*(?:\{\s(.*?)[;\n]\s*\}|\(([^()]*)\)|(?:for|while|until)\b(.*?)\bdone\b)\s*"
-                        r"(?:>>?(?!\s*(?:&|/dev/(?:stdout|stderr|tty)))|\|(?!\|)(?!\s*(?:sudo\s+)?(?:cat|head|tail|sort|tee|"
-                        r"less|more|nl|uniq|column|grep|egrep|fgrep|rg)\b))")
+_OPENS = {"{": "}", "for": "done", "select": "done", "while": "done", "until": "done", "if": "fi", "case": "esac"}
+_SHOWS_INPUT = {"cat", "head", "tail", "sort", "tee", "less", "more", "nl", "uniq", "column", "grep", "egrep", "fgrep", "rg",
+                "awk", "gawk", "sed", "cut", "tr", "rev", "base64", "xxd", "od", "tac", "paste", "fold", "bat", "batcat", "jq", "yq"}
+_TERMINAL = re.compile(r"/dev/(?:stdout|stderr|tty|fd/[0-2])$|/proc/[^/]+/fd/[0-2]$|\(\.\.\.\)")
+
+
+def _stdout_of(redirs):
+    """Where these redirections put standard output: "file", "shown" (still on the screen) or None (not touched)."""
+    where = None
+    for op, fd, target in redirs:
+        if fd not in (None, "1"):
+            continue
+        if op in (">", ">>", ">|", "&>", "&>>"):
+            where = "shown" if _TERMINAL.search(target) else "file"
+        elif op == ">&":
+            where = "shown" if target.isdigit() else "file"
+    return where
+
+
+def _command_words(words):
+    """The program and its arguments, without keywords, `sudo`, `command`, `env` and their options."""
+    k = 0
+    while k < len(words) and (words[k] in ("then", "do", "else", "elif", "!", "time", "sudo", "command", "env", "{")
+                              or k and words[k].startswith("-") or "=" in words[k]):
+        k += 1
+    return words[k:]
 
 
 def _group_hides(name, command):
-    """Every `$name` of the command sits in a group whose output goes to a file or another program."""
+    """Every echo / printf that names $name has its standard output taken away, by its own redirection or by that of a
+    group it really stands in ({ }, ( ), a loop, if). Read from the parser's own tokens, so a redirection elsewhere on the
+    line hides nothing."""
+    toks = tokenize(strip_heredocs(command))[0]
+    segments, outputs, stack, words, redirs, closed = [], {}, [], [], [], []
+
+    def flush(op):
+        nonlocal words, redirs, closed
+        for group in closed:
+            outputs[group] = (redirs, op in ("|", "|&"), len(segments))
+        segments.append((words, redirs, op, tuple(g for g, _ in stack), bool(closed)))
+        words, redirs, closed = [], [], []
+
+    opened, k = 0, 0
+    while k < len(toks):
+        kind, val = toks[k]
+        if kind == "w":
+            word = unbrace(val)
+            start = not _command_words(words)
+            if start and word in _OPENS:
+                opened += 1
+                stack.append((opened, _OPENS[word]))
+                if word != "{":
+                    words.append(word)
+                if word in ("while", "until", "if"):
+                    words = []
+            elif start and stack and word == stack[-1][1]:
+                closed.append(stack.pop()[0])
+            else:
+                words.append(word)
+        elif kind == "redir":
+            target = unbrace(toks[k + 1][1]) if k + 1 < len(toks) and toks[k + 1][0] == "w" else ""
+            k += bool(target)
+            redirs.append((str(val), getattr(val, "fd", None), target))
+        elif val == "(":
+            if _command_words(words):
+                flush(";")
+            opened += 1
+            stack.append((opened, ")"))
+        elif val == ")":
+            if stack and stack[-1][1] == ")":
+                if words or redirs or closed:
+                    flush(";")
+                closed.append(stack.pop()[0])
+        else:
+            flush(val)
+        k += 1
+    flush(";")
+
+    def shows(index):
+        """Does the pipeline that starts at segment `index` put what it is fed on the screen?"""
+        for n in range(index, len(segments)):
+            words, redirs, op, _, _ = segments[n]
+            prog = _command_words(words)
+            head = os.path.basename(prog[0]) if prog else ""
+            if head in ("", "while", "until", "read", "for"):
+                return True                            # a group or a loop reads it: what it does is not followed
+            if head == "xargs":
+                return not prog[1:] or any(os.path.basename(x) in ("echo", "printf", "cat") for x in prog[1:])
+            if head not in _SHOWS_INPUT or head in ("grep", "egrep", "fgrep", "rg") and any(
+                    re.fullmatch(r"-[a-zA-Z]*[qc][a-zA-Z]*", x) for x in prog):
+                return False
+            if head == "tee" and any(_TERMINAL.search(x) for x in prog[1:]):
+                return True
+            where = _stdout_of(redirs)
+            if where:
+                return where == "shown"
+            if op not in ("|", "|&"):
+                return True
+        return True
+
     wanted = re.compile(r"\$\{?" + re.escape(name) + r"(?![A-Za-z0-9_])")
-    inside = sum(len(wanted.findall("".join(g or "" for g in m.groups()))) for m in _GROUP_OUT.finditer(command[:8000]))   # longer: judged
-    return inside > 0 and inside == len(wanted.findall(command))
+    found = False
+    for index, (words, redirs, op, groups, _) in enumerate(segments):
+        prog = _command_words(words)
+        if not prog or os.path.basename(prog[0]) not in ("echo", "printf") or not any(wanted.search(w) for w in prog[1:]):
+            continue
+        found = True
+        where = _stdout_of(redirs)
+        if where is None and op in ("|", "|&"):
+            where = "shown" if shows(index + 1) else "file"
+        for group in reversed(groups):
+            if where is not None:
+                break
+            out, piped, at = outputs.get(group, ([], False, 0))
+            where = _stdout_of(out)
+            if where is None and piped:
+                where = "shown" if shows(at + 1) else "file"
+        if where != "file":
+            return False
+    return found
 
 
 def _secret_var(name):
