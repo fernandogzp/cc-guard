@@ -99,6 +99,57 @@ class RuleExamples(unittest.TestCase):
         self.assertEqual(sorted(set(EXAMPLE_CONFIG) - set(G.CONFIG_KEYS)), [])
 
 
+class Review117(unittest.TestCase):
+    """What an independent review got past the ported rules. Judged in process; nothing here is run."""
+
+    def hit(self, command, cwd="", repos=None):
+        import rules as R
+        fx = R.TEST_FIXTURES if repos is None else None
+        at = cwd if os.path.isabs(cwd) else os.path.join(G.HOME, cwd) if cwd else G.HOME
+        ctx = G.Ctx(tool="Bash", tool_input={"command": command}, cwd=at, fixtures=fx, session_id="t")
+        return {h.rule.id for h in G.evaluate(ctx, disabled=set(), strict=True)}
+
+    def rows(self, rule, stopped=(), passing=(), cwd=""):
+        for c in stopped:
+            self.assertIn(rule, self.hit(c, cwd), c)
+        for c in passing:
+            self.assertNotIn(rule, self.hit(c, cwd), c)
+
+    @staticmethod
+    def repo(path, ignore=""):
+        """A real repository with one commit, one changed file, one new file and (with `ignore`) an ignored one."""
+        def git(*a):
+            subprocess.run(["git", "-C", path, "-c", "user.name=t", "-c", "user.email=t@example.invalid",
+                            "-c", "protocol.file.allow=always", *a], check=True, capture_output=True)
+
+        def put(name, text):
+            with open(os.path.join(path, name), "w") as h:
+                h.write(text)
+
+        os.makedirs(path, exist_ok=True)
+        git("init", "-q")
+        put("app.py", "a = 1\n")
+        if ignore:
+            put(".gitignore", ignore + "\n")
+        git("add", "-A")
+        git("commit", "-qm", "one")
+        return git, put
+
+    def test_a_save_without_ignored_files_does_not_cover_them(self):
+        with tempfile.TemporaryDirectory(dir=HERE) as top:
+            d = os.path.join(top, "ign")
+            git, put = self.repo(d, ignore=".env")
+            put(".env", "X=1\n")
+            put("app.py", "a = 2\n")
+            for c in ("git add -A && git commit -m wip && git clean -fdx", "git add -A && git commit -m wip; git clean -fdX",
+                      "git stash -u && git clean -fdx"):
+                self.assertIn("git-discard-work", self.hit(c, d, repos=True), c)
+            for c in ("git stash -a && git clean -fdx", "git add -A && git commit -m wip && git clean -fd"):
+                self.assertNotIn("git-discard-work", self.hit(c, d, repos=True), c)
+
+    # -- end of Review117
+
+
 class Parser(unittest.TestCase):
     def names(self, s, cwd=H):
         return [c.name for c in G.parse(s, cwd)]

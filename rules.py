@@ -3164,7 +3164,8 @@ def _git_discard(cmd):
 
 
 def _git_saves(cmd):
-    """-> (dir, covers untracked files too) when this git command puts the work somewhere it can be got back."""
+    """-> (dir, what it covers) when this git command puts the work somewhere it can be got back: 0 tracked changes, 1
+    untracked files too, 2 ignored files too (only `git stash -a` does that)."""
     if cmd.name != "git":
         return None
     sub, rest, d, _ = _git(cmd)
@@ -3172,10 +3173,12 @@ def _git_saves(cmd):
         args = rest[1:] if rest[:1] in (["push"], ["save"]) else rest
         partial = any(a in ("--", "-p", "--patch", "-S", "--staged") for a in args) or rest[:1] != ["save"] and any(
             not a.startswith("-") and not (i and re.fullmatch(r"-[a-zA-Z]*m|--message", args[i - 1])) for i, a in enumerate(args))
-        return None if partial else (d, any(a in ("-u", "--include-untracked", "-a", "--all") for a in args))
+        covers = 2 if any(a == "--all" or re.fullmatch(r"-[a-zA-Z]*a[a-zA-Z]*", a) for a in args) else \
+            1 if any(a == "--include-untracked" or re.fullmatch(r"-[a-zA-Z]*u[a-zA-Z]*", a) for a in args) else 0
+        return None if partial else (d, covers)
     if sub == "commit" and any(a == "--all" or (a.startswith("-") and not a.startswith("--") and "a" in a[1:])
                                for a in rest):
-        return d, False                               # commit -a takes every tracked change; a plain commit may not
+        return d, 0                                   # commit -a takes every tracked change; a plain commit may not
     return None
 
 
@@ -3200,7 +3203,7 @@ def _lost_work(what, d, paths, kind, ctx):
         return f"{what} drops saved work ({len(entries)} stash entr{'y' if len(entries) == 1 else 'ies'})" if entries else None
     args = ["status", "--porcelain"]
     args.append("--untracked-files=no" if kind == "tracked" else "--untracked-files=normal")   # `all` walks every new dir
-    if kind == "ignored":
+    if kind in ("ignored", "only-ignored"):
         args.append("--ignored")
     if paths:
         args += ["--", *paths]
@@ -3210,11 +3213,13 @@ def _lost_work(what, d, paths, kind, ctx):
     if lines == "unknown":
         return f"{what}: git did not answer in time, so uncommitted work could not be ruled out"
     if kind != "tracked":
-        lines = [ln for ln in lines if ln.startswith("??") or (kind == "ignored" and ln.startswith("!!"))]
+        marks = {"untracked": ("??",), "ignored": ("??", "!!"), "only-ignored": ("!!",)}[kind]
+        lines = [ln for ln in lines if ln.startswith(marks)]
     if not lines:
         return None
     names = ", ".join(ln[3:] for ln in lines[:3]) + (", …" if len(lines) > 3 else "")
-    label = {"tracked": "uncommitted change", "untracked": "untracked file", "ignored": "untracked or ignored file"}[kind]
+    label = {"tracked": "uncommitted change", "untracked": "untracked file", "ignored": "untracked or ignored file",
+             "only-ignored": "ignored file"}[kind]
     return f"{what} in {d} destroys {len(lines)} {label}{'' if len(lines) == 1 else 's'}: {names}"
 
 
@@ -3273,9 +3278,9 @@ def git_discard_work(cmds, ctx):
         if not s and c.name == "git":
             sub, rest, at, _ = _git(c)
             if sub == "commit" and at in staged and "--" not in rest:
-                s = at, staged[at] == "all"
+                s = at, 1 if staged[at] == "all" else 0
         if s:
-            saved[s[0]] = saved.get(s[0], False) or s[1]
+            saved[s[0]] = max(saved.get(s[0], 0), s[1])
             continue
         found = _git_discard(c)
         if not found:
@@ -3283,8 +3288,10 @@ def git_discard_work(cmds, ctx):
         what, d, paths, kind = found
         if kind == "tracked" and d in saved:
             continue
-        if kind in ("untracked", "ignored") and saved.get(d):
+        if kind == "untracked" and saved.get(d) or kind == "ignored" and saved.get(d) == 2:
             continue
+        if kind == "ignored" and saved.get(d) == 1:
+            kind = "only-ignored"                     # `add -A` and `stash -u` leave ignored files where they are
         if _made_temp(d, _command_text(ctx)):
             continue
         if paths and any("$" in p or "`" in p for p in paths):
