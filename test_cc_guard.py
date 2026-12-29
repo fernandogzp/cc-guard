@@ -454,6 +454,15 @@ class Release117(unittest.TestCase):
         self.assertEqual(self.hit("for r in clean clean; do git -C $r reset --hard; done"), set())
         self.assertEqual(self.hit("for d in /tmp/x /tmp/y; do cd $d && rm -rf build; done"), set())
 
+    def test_a_directory_only_the_shell_knows(self):
+        for c in ('cd "$(git rev-parse --show-toplevel)" && git reset --hard', 'cd "$REPO" && git reset --hard',
+                  'git -C "$(pwd)" checkout -- .'):
+            self.assertIn("git-discard-work", self.hit(c, "proj"), c)
+            self.assertEqual(self.hit(c, "clean"), set(), c)
+        for c in ('T=$(mktemp -d); git clone -q . "$T" && cd "$T" && git reset --hard HEAD~1',
+                  'T=$(mktemp -d); cp -a . "$T"; rm -rf "$T/.git"'):
+            self.assertEqual(self.hit(c, "proj") & {"git-discard-work", "delete-git-dir"}, set(), c)
+
     # -- end of Release117
 
 

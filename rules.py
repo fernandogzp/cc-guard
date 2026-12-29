@@ -3121,6 +3121,21 @@ def _lost_work(what, d, paths, kind, ctx):
     return f"{what} in {d} destroys {len(lines)} {label}{'' if len(lines) == 1 else 's'}: {names}"
 
 
+def _written_dir(d):
+    """`cd "$(git rev-parse --show-toplevel)"`, `git -C "$REPO"`: the path up to the first piece only the shell knows. From
+    a repository that is the repository itself; asking git about the unexpanded word answered "not a work tree": a pass."""
+    parts = d.split("/")
+    for k, p in enumerate(parts):
+        if "$" in p or "`" in p:
+            return "/".join(parts[:k]) or "/"
+    return d
+
+
+def _made_temp(path, command):
+    """`T=$(mktemp -d); ... cd "$T"`: an unexpanded path on a line that makes its own temporary directory is that one."""
+    return ("$" in path or "`" in path) and bool(re.search(r"(?:\$\(|`)\s*mktemp\b", command))
+
+
 @rule("git-discard-work", "ask",
       "this throws away work that exists nowhere else: uncommitted changes, untracked files or stash entries are not "
       "in any commit, so no reflog brings them back",
@@ -3157,7 +3172,9 @@ def git_discard_work(cmds, ctx):
             continue
         if kind in ("untracked", "ignored") and saved.get(d):
             continue
-        lost = _lost_work(what, d, paths, kind, ctx)
+        if _made_temp(d, _command_text(ctx)):
+            continue
+        lost = _lost_work(what, _written_dir(d), paths, kind, ctx)
         if lost:
             return lost
     return False
@@ -3335,7 +3352,7 @@ def delete_git_dir(cmd, ctx):
     if cmd.name != "rm" or not rec or re.search(r"\bgit\s+clone\b", _command_text(ctx)):
         return False                                  # a fresh clone turned into a new project loses nothing
     for p in paths:
-        if os.path.basename(os.path.normpath(p)) == ".git" and not _in_tmp(p):
+        if os.path.basename(os.path.normpath(p)) == ".git" and not _in_tmp(p) and not _made_temp(p, _command_text(ctx)):
             return p
     return False
 
