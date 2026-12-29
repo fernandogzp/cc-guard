@@ -6,28 +6,42 @@
 
 - A loop over several values was judged once, with the values side by side, so `git -C $r reset --hard` read the second
   value as the git command and `cd $d` only went to the first. When the line has `cd`, `pushd` or `git`, it is now also
-  judged once for each value, up to 16. Later values, and a glob such as `for r in */`, are still not looked at.
+  judged once for each value, and once for each combination of nested loops, up to 16 of each.
+- What is then not looked at: values and combinations past 16, a glob such as `for r in */`, and, on a long line or with
+  slow repositories, the readings left once the time for them is spent. The first reading is always judged; further ones
+  are always made while line length times their number stays under 24,000 characters, then only during the first third
+  of the hook's deadline. A git question that has no time left in one of those further readings is not asked; in the
+  first reading it asks you.
 - `git-discard-work` asked git about a directory only the shell knows (`cd "$(git rev-parse --show-toplevel)"`,
   `git -C "$REPO"`), got "not a work tree" and passed. It now looks at the path up to the first such piece. A directory
-  the same line makes with `mktemp` is left alone.
+  the same line makes with `mktemp` is left alone; `$1` or a variable set another way is not such a directory.
 - `git-discard-work` now sees `git checkout <commit> <paths>` (`git checkout HEAD .`), `git checkout -- $(...)` and
   `... | xargs git checkout --`.
-- `git commit --amend` without `-a` and `git stash push <path>` no longer count as saving the work.
-  `git add -A && git commit` now does, and `git clean <path>` is judged by what is under that path.
+- What counts as saving the work is narrower: not `git commit --amend` without `-a`, not `git stash push <path>`, not a
+  dry run, not a commit of some paths, and not `git add -A` followed by a `reset`, `restore` or `rm` before the commit.
+  `git add -A && git commit` counts. Neither it nor `git stash -u` saves ignored files, so `git clean -fdx` after them
+  is asked about when there are any.
+- The word after `git clean -e` is a pattern, not a path: `git clean -fde .env` passed.
+- With `--recurse-submodules`, `submodule.recurse` or `git submodule update` on the line, the work in submodules is
+  looked at too. Without them it is not, as git leaves it alone.
 - `${VAR:?}` and `${VAR?}` are read as the variable. `rm -rf "${HOME:?}/.ssh"` passed.
 - `rm-empty-var` took any word equal to the variable's name as setting it, so `rm -rf "$out/"* && mkdir -p out` passed.
-  Only an assignment, `for`, `read` and the like count now. `set -u`, `source` or `eval` before the `rm`, and
-  `[ -n "$out" ] &&` in front of it, pass.
-- The git probe ran the clean filters named in the repository's own config. They are now switched off for the probe,
-  submodules are not entered, and new directories are no longer walked file by file.
+  Only an assignment, `for`, `read` and the like count now. `set -u` protects the `rm` only where it is still on (not
+  from a subshell, a heredoc or a quoted command, not after `set +u`), and a test such as `[ -n "$out" ] &&` only what
+  depends on it. `source`, `.` and `eval` do not count: use `${out:?}`.
+- `print-secrets` took the word after some options for their value, so `cat -n ~/.ssh/id_rsa`, `base64 -d` on a key and
+  `yq -e '.a' file` passed. Every word that is not an option is now looked at.
+- The git probe ran the clean filters named in the repository's own config. They are now switched off for the probe, and
+  new directories are no longer walked file by file.
 - `killall -s KILL node` and `killall my-app node` passed: `killall` was read with `pkill`'s options, and only the first
   name counted.
 - `sql-destroy` reads a script piped from `cat` or given as `psql -qf`; `delete-git-dir` sees `rm -rf .git/*`.
 
 ### False alarms
 
-- `print-secret-env`: an `echo` inside `{ ...; } > file` or `( ... ) | program` prints nothing.
-- `pipe-to-shell`: `curl ... | python3 -m json.tool` reads the download as data.
+- `print-secret-env`: an `echo` inside `{ ...; } > file` or `( ... ) | program` prints nothing. An echo sent to `>&2`, or
+  into a program that shows what it is fed (`cat`, `grep`, `tee`, `sed`, ...), still does.
+- `pipe-to-shell`: `curl ... | python3 -m json.tool` reads the download as data (with no file operand).
 - `print-secrets`: the filter of `jq` or `yq` is not a file (`jq .env package.json`).
 - `test-pipe-then-commit`: `uv add`, `pnpm why` and `remove` run no tests.
 - `no-verify`: `git commit -uno` is the untracked files mode, not `-n`.

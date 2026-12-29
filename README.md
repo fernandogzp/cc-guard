@@ -177,7 +177,7 @@ git repository for the work-tree probe, and the two companions:
 ```
 $ python3 -m unittest -q test_cc_guard
 ----------------------------------------------------------------------
-Ran 128 tests in 36.659s
+Ran 140 tests in 72.786s
 
 OK
 cc-guard test: 1366/1366 examples ok, 57 rules, 0 failure(s)
@@ -550,7 +550,7 @@ Probes: a few rules look at the machine before they answer (`git status` for `gi
 current branch for `push-default-branch`, `systemctl is-enabled`, the process list). Each one is limited
 to 2 or 3 seconds, git is asked without taking locks, and when git does not answer in time the verdict
 says so instead of guessing. `git status` runs with the filters the repository's own config names switched off,
-so that looking at a repository runs none of its commands, and it does not look inside submodules.
+so that looking at a repository runs none of its commands, and it looks inside submodules only when the command reaches into them.
 
 ## What it runs, reads and sends
 
