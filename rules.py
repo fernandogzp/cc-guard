@@ -2983,6 +2983,22 @@ ALWAYS_SET = {"HOME", "PWD", "USER", "LOGNAME", "UID", "EUID", "HOSTNAME", "SHEL
               "BASHPID", "PPID"}
 
 
+#: the shell stops at an unset variable, or takes its variables from a text the guard cannot read. Only as a command
+#: of its own, and only before the `rm`
+_UNSET_IS_SAFE = re.compile(r"(?:^|[;&|({\n]|\bthen|\bdo)\s*(?:set\s+(?:-[a-zA-Z]+\s+)*-(?:[a-zA-Z]*u[a-zA-Z]*(?![\w-])|"
+                            r"[a-zA-Z]*o\s+nounset)|(?:source|\.|eval)\s)")
+
+
+def _binds(name, command):
+    """The command itself gives `name` a value, or stops unless it has one. A bare word that only equals the name
+    (`mkdir -p out` for $out) is not that."""
+    n = re.escape(name)
+    test = r"\[\[?\s+-%s\s+\"?\$\{?" + n + r"\}?\"?\s+\]\]?\s*&&"
+    return re.search(r"(?<![\w$])" + n + r"\+?=|\$\{" + n + r"(?::?\?|:?=)"
+                     r"|\b(?:for|select)\s+" + n + r"\b|\b(?:read|mapfile|readarray|getopts)\b[^;&|\n]*(?<![\w$])" + n + r"\b"
+                     r"|\bprintf\s+-v\s+" + n + r"\b|" + test % "[nd]" + "|" + test % "z" + r"\s*(?:exit|return)\b", command)
+
+
 def _without_empty_vars(word, ctx):
     """`word` as the shell would see it if every variable nobody set were empty. -> (text, [those names]); text is None
     when the word also holds a variable that IS set somewhere (its value is unknown: nothing to judge)."""
@@ -2991,8 +3007,7 @@ def _without_empty_vars(word, ctx):
     def sub(m):
         nonlocal opaque
         name = m.group(1) or m.group(2)
-        bound = re.search(r"(?<![\w$])(?<!\$\{)" + re.escape(name) + r"(?!\w)", command)   # NAME=, for NAME, read NAME
-        if name in ALWAYS_SET or ctx.env(name) or bound:
+        if name in ALWAYS_SET or ctx.env(name) or _binds(name, command):
             opaque = True
             return ""
         names.append(name)
@@ -3018,17 +3033,25 @@ def _wipes(text):
       "variable in the same command",
       "general: the unset-variable rm (the bug behind Steam's `rm -rf \"$STEAMROOT/\"*` in 2015)",
       block=['rm -rf "$BUILD_DIR/"', "rm -rf $STEAMROOT/*", 'rm -rf "${TARGET}/"*', "sudo rm -rf $PREFIX/usr",
-             "rm -rf ~/$PROJECT", 'cd /srv && rm -fr "$APP"/*', "rm -r $A/$B", "bash -c 'rm -rf $OUT/*'"],
+             "rm -rf ~/$PROJECT", 'cd /srv && rm -fr "$APP"/*', "rm -r $A/$B", "bash -c 'rm -rf $OUT/*'",
+             'rm -rf "$out/"* && mkdir -p out', 'rm -rf "$OUT/"*; . ./build.env', 'set +u; rm -rf "$OUT/"*',
+             'echo "set -u"; rm -rf "$OUT/"*', '[ -z "$OUT" ] && echo empty; rm -rf "$OUT/"*'],
       allow=['docker exec app rm -rf "$BUILD_DIR/"', 'rm -rf "${BUILD_DIR:?}/"', 'BUILD_DIR=/tmp/b; rm -rf "$BUILD_DIR/"', 'for d in a b; do rm -rf "$d/"; done',
              'rm -rf "$HOME/.cache/x"', "rm -rf $DIR/node_modules", 'read -r target; rm -rf "$target/"',
              'rm -rf "$PWD/build"', 'rm -rf "$CI_WORKSPACE/"', "rm -f $LOG/*", 'rm -rf "build/$NAME/"',
-             "echo 'rm -rf $DIR/'", 'export OUT=/tmp/o && rm -rf "$OUT/"*'],
+             "echo 'rm -rf $DIR/'", 'export OUT=/tmp/o && rm -rf "$OUT/"*',
+             'set -euo pipefail; rm -rf "$OUT/"*', '. ./build.env && rm -rf "$OUT/"*', '[ -n "$OUT" ] && rm -rf "$OUT/"*',
+             '[ -z "$OUT" ] && exit 1; rm -rf "$OUT/"*'],
       host=True)
 def rm_empty_var(cmd, ctx):
     if cmd.name != "rm":
         return False
     short, long_ = _flags(cmd)
     if not ({"r", "R"} & short or "--recursive" in long_):
+        return False
+    command = _command_text(ctx)
+    first = re.search(r"\brm\s", command)
+    if _UNSET_IS_SAFE.search(command[:first.start()] if first else ""):
         return False
     for w in _positionals(cmd):
         text, names = _without_empty_vars(w, ctx)
