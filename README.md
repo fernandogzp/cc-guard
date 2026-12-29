@@ -177,7 +177,7 @@ git repository for the work-tree probe, and the two companions:
 ```
 $ python3 -m unittest -q test_cc_guard
 ----------------------------------------------------------------------
-Ran 129 tests in 46.000s
+Ran 128 tests in 36.659s
 
 OK
 cc-guard test: 1366/1366 examples ok, 57 rules, 0 failure(s)
