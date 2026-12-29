@@ -219,6 +219,17 @@ class Review117(unittest.TestCase):
             "git commit -qa -m 'a b' --no-edit && git reset --hard",
             "git add -A && git commit --author 'a <b@c>' -uno -m wip && git reset --hard",), cwd='proj')
 
+    def test_the_word_after_exclude_is_a_pattern(self):
+        self.rows('git-discard-work', (
+            'git clean -fde .env',
+            'git clean -fdxe node_modules',
+            'git clean -xdfe node_modules -e .env',
+            'git clean -fde.env',
+            'git clean -fd --exclude .env',
+            "git clean -dfe '*.log'",), (
+            'git clean -nfde .env',
+            'git clean -fd -- src',), cwd='proj')
+
     # -- end of Review117
 
 

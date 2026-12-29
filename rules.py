@@ -3278,11 +3278,27 @@ def _git_discard(cmd):
     if sub == "switch" and any(a in ("-f", "--force", "--discard-changes") for a in rest):
         return "git switch --discard-changes", d, None, "tracked"
     if sub == "clean":
-        short = set("".join(a[1:] for a in flags if not a.startswith("--")))
-        if "n" in short or "--dry-run" in flags or not ("f" in short or "--force" in flags):
+        letters, paths, skip, ended = set(), [], False, False
+        for a in rest:
+            if skip:
+                skip = False                          # the pattern of -e / --exclude: not a path
+            elif ended:
+                paths.append(a)
+            elif a == "--":
+                ended = True
+            elif a == "--exclude":
+                skip = True
+            elif a.startswith("--"):
+                letters.add(a.split("=", 1)[0])
+            elif a.startswith("-") and len(a) > 1:
+                head, e, tail = a[1:].partition("e")  # -fdxe PATTERN, -fdxePATTERN
+                letters.update(head)
+                skip = bool(e) and not tail
+            else:
+                paths.append(a)
+        if "n" in letters or "--dry-run" in letters or not ("f" in letters or "--force" in letters):
             return None
-        paths = [a for i, a in enumerate(rest) if not a.startswith("-") and not (i and rest[i - 1] in ("-e", "--exclude"))]
-        return "git clean", d, paths or None, ("ignored" if {"x", "X"} & short else "untracked")
+        return "git clean", d, paths or None, ("ignored" if {"x", "X"} & letters else "untracked")
     if sub == "stash" and rest[:1] in (["drop"], ["clear"]):
         return f"git stash {rest[0]}", d, None, "stash"
     return None
