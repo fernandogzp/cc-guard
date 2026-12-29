@@ -3439,7 +3439,7 @@ def _made_temp(path, command):
     ran = re.findall(r"(?:\$\((?!\()|`)\s*([^\s)`]+)", command)
     if "mktemp" not in ran:
         return False
-    names = re.findall(r"\$\{?([A-Za-z_]\w*)", path)
+    names = re.findall(r"\$\{?([A-Za-z_0-9@*#?!]\w*)", path)    # $1 and $@ are names too
     if names:
         return all(re.search(r"\b" + n + r"=[\"']?(?:\$\(|`)\s*mktemp\b", command) for n in names)
     return all(x == "mktemp" for x in ran)

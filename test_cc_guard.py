@@ -279,6 +279,15 @@ class Review117(unittest.TestCase):
             git("config", "submodule.recurse", "true")
             self.assertIn("git-discard-work", self.hit("git reset --hard", d, repos=True))
 
+    def test_a_positional_parameter_is_not_the_mktemp_directory(self):
+        self.rows('git-discard-work', (
+            'f() { cd "$1" && L=$(mktemp) && git reset --hard; }; f .',
+            'L=$(mktemp); git -C "$1" reset --hard',), (
+            'T=$(mktemp -d); cd "$T" && git reset --hard',), cwd='proj')
+        self.rows('delete-git-dir', (
+            'L=$(mktemp); rm -rf "$1/.git"',), (
+            'T=$(mktemp -d); rm -rf "$T/.git"',), cwd='proj')
+
     # -- end of Review117
 
 
