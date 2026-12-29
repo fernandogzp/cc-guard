@@ -475,6 +475,29 @@ class Release117(unittest.TestCase):
         self.assertIn("print-secret-env", self.hit('echo "${GITHUB_TOKEN:?}"'))
         self.assertEqual(self.hit('rm -rf "${BUILD_DIR:?}/"'), set())
 
+    def test_the_probe_runs_no_filter_of_the_repository(self):
+        with tempfile.TemporaryDirectory() as repo:
+            mark, f = os.path.join(repo, "ran"), os.path.join(repo, "f.txt")
+
+            def git(*args):
+                subprocess.run(["git", "-C", repo, *args], check=True, capture_output=True)
+
+            def put(path, text):
+                with open(path, "w") as h:
+                    h.write(text)
+
+            git("init", "-q")
+            put(f, "one\n")
+            git("add", "f.txt")
+            git("-c", "user.name=t", "-c", "user.email=t@example.invalid", "commit", "-qm", "one")
+            git("config", "filter.x.clean", f"touch {mark}; cat")
+            git("config", "filter.x.required", "true")
+            put(os.path.join(repo, ".git", "info", "attributes"), "* filter=x\n")
+            put(f, "two\n")
+            lines = G.Ctx(cwd=repo).git(repo, "status", "--porcelain", "--untracked-files=no")
+            self.assertEqual(lines, [" M f.txt"])
+            self.assertFalse(os.path.exists(mark), "the guard ran the repository's filter")
+
     # -- end of Release117
 
 

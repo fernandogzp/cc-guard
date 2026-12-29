@@ -1887,7 +1887,7 @@ class Ctx:
         except (OSError, ValueError):
             return None
 
-    def git(self, cwd: str, *args, timeout=2.0):
+    def git(self, cwd: str, *args, timeout=2.2):
         """A read-only git query in `cwd`. -> its output lines; None when `cwd` is not a work tree (or git is absent);
         "unknown" when git did not answer in time (a rule then says so instead of guessing)."""
         if self.fx is not None:
@@ -1902,10 +1902,19 @@ class Ctx:
     def _git_now(self, cwd, args, timeout):
         import subprocess
         # no optional locks (never write index.lock under the session), no fsmonitor hook from the repository's config
-        argv = ["git", "--no-optional-locks", "-c", "core.fsmonitor=false", "-C", cwd, *args]
+        argv = ["git", "--no-optional-locks", "-c", "core.fsmonitor=false", "-c", "core.hooksPath=/dev/null", "-C", cwd]
+        env = dict(os.environ, LC_ALL="C", GIT_TERMINAL_PROMPT="0")
         try:
-            r = subprocess.run(argv, capture_output=True, text=True, timeout=timeout,
-                               env=dict(os.environ, LC_ALL="C", GIT_TERMINAL_PROMPT="0"))
+            if args[:1] == ("status",):
+                # `status` runs the clean filters the repository's own config names: a clone an agent wrote would run its
+                # command inside this hook. Reading the config runs nothing, so those filters are blanked first.
+                c = subprocess.run(argv + ["config", "--local", "--includes", "--name-only", "--get-regexp", r"^filter\."],
+                                   capture_output=True, text=True, errors="replace", timeout=timeout, env=env)
+                for name in sorted({k[len("filter."):].rsplit(".", 1)[0] for k in c.stdout.split("\n") if k}):
+                    for key, value in (("clean", ""), ("smudge", ""), ("process", ""), ("required", "false")):
+                        argv[1:1] = ["-c", f"filter.{name}.{key}={value}"]
+                args = ("status", "--ignore-submodules=all") + args[1:]     # a submodule has a config of its own
+            r = subprocess.run(argv + list(args), capture_output=True, text=True, errors="replace", timeout=timeout, env=env)
         except subprocess.TimeoutExpired:
             return "unknown"
         except (OSError, ValueError):

@@ -2846,8 +2846,8 @@ TEST_FIXTURES = {
             "status --porcelain --untracked-files=no": [" M api/app.py", "M  api/db.py"],
             "status --porcelain --untracked-files=no -- api/app.py": [" M api/app.py"],
             "status --porcelain --untracked-files=no -- .": [" M api/app.py", "M  api/db.py"],
-            "status --porcelain --untracked-files=all": [" M api/app.py", "?? notes.txt"],
-            "status --porcelain --untracked-files=all --ignored": [" M api/app.py", "?? notes.txt", "!! .env"],
+            "status --porcelain --untracked-files=normal": [" M api/app.py", "?? notes.txt"],
+            "status --porcelain --untracked-files=normal --ignored": [" M api/app.py", "?? notes.txt", "!! .env"],
             "stash list": ["stash@{0}: WIP on main: 1a2b3c4 work in progress"],
             "symbolic-ref --short HEAD": ["main"],
             "symbolic-ref --short refs/remotes/origin/HEAD": ["origin/main"]},
@@ -3128,7 +3128,7 @@ def _lost_work(what, d, paths, kind, ctx):
             return f"{what}: git did not answer in time, so the stash could not be checked"
         return f"{what} drops saved work ({len(entries)} stash entr{'y' if len(entries) == 1 else 'ies'})" if entries else None
     args = ["status", "--porcelain"]
-    args.append("--untracked-files=no" if kind == "tracked" else "--untracked-files=all")
+    args.append("--untracked-files=no" if kind == "tracked" else "--untracked-files=normal")   # `all` walks every new dir
     if kind == "ignored":
         args.append("--ignored")
     if paths:
