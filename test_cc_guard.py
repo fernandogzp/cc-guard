@@ -463,6 +463,12 @@ class Release117(unittest.TestCase):
                   'T=$(mktemp -d); cp -a . "$T"; rm -rf "$T/.git"'):
             self.assertEqual(self.hit(c, "proj") & {"git-discard-work", "delete-git-dir"}, set(), c)
 
+    def test_checkout_of_a_commit_over_paths(self):
+        for c in ("git checkout HEAD .", "git checkout main .", "git checkout HEAD api/app.py"):
+            self.assertIn("git-discard-work", self.hit(c, "proj"), c)
+            self.assertEqual(self.hit(c, "clean"), set(), c)
+        self.assertEqual(self.hit("git checkout -b feature main", "proj"), set())
+
     # -- end of Release117
 
 

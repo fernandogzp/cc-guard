@@ -3063,6 +3063,9 @@ def _git_discard(cmd):
         if pos and not any(a in ("-b", "-B", "--orphan", "-t", "--track") for a in rest) and \
                 all(a == "." or exists(_abspath(a, d)) for a in pos):
             return "git checkout <paths>", d, pos, "tracked"
+        if len(pos) > 1 and not any(a in ("-b", "-B", "--orphan", "-t", "--track") for a in rest) and \
+                all(a == "." or exists(_abspath(a, d)) for a in pos[1:]):
+            return "git checkout <commit> <paths>", d, pos[1:], "tracked"      # `git checkout HEAD .`
         return None
     if sub == "restore":
         staged_only = any(a in ("--staged", "-S") for a in rest) and not any(a in ("--worktree", "-W") for a in rest)
