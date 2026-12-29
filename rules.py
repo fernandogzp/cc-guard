@@ -1812,6 +1812,7 @@ def hooks_path(cmd, ctx):
              "git commit --amend -n --no-edit", "git commit -uno -n -m x", "git commit -nuno -m x",
              "git commit -anm wip", "git commit -uno --no-verify -m x"],
       allow=["git commit -m 'no verify needed'", "git commit -am fix", "git push -n origin main", "git commit -m n",
+             "git commit -uno -m wip", "git commit -aunormal -m wip",
              "cd /tmp/hook-test && git commit -q --no-verify -m t"])
 def no_verify(cmd, ctx):
     if cmd.name != "git":
@@ -1832,6 +1833,7 @@ def no_verify(cmd, ctx):
             if a in ("-m", "-F", "-C", "-c", "--author", "--date", "-t", "--template", "--fixup", "--squash"):
                 skip = True
                 continue
+            a = re.sub(r"u(?:no|normal)$", "", a) if a.startswith("-") else a      # -uno: untracked files "no"
             if a.startswith("-") and not a.startswith("--") and "n" in a[1:]:
                 head = a[1:a.index("n") + 1] if "n" in a else ""
                 if "m" not in head[:-1] and "F" not in head[:-1]:
