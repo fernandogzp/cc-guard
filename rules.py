@@ -3045,8 +3045,8 @@ _HEREDOC = re.compile(r"<<(-?)[ \t]*(['\"]?)([A-Za-z_]\w*)\2")
 
 
 def _rm_guards(command, name, scope=False, chain=False, depth=0):
-    """For every simple command of the text that removes something named with $name: is it guarded? A guard is `set -u`,
-    `source` / `eval` before it in the same or an enclosing subshell, or a test of "$name" that this command depends on
+    """For every simple command of the text that removes something named with $name: is it guarded? A guard is `set -u`
+    before it in the same or an enclosing subshell, or a test of "$name" that this command depends on
     (`&&`, `if ... then`, `|| exit`). A test elsewhere on the line guards nothing."""
     if depth > 3 or len(command) > 20000:
         return [False]
@@ -3106,7 +3106,7 @@ def _rm_guards(command, name, scope=False, chain=False, depth=0):
         t = test.match(text)
         kind = None if "!" in keys or not t else "z" if "z" in (t.group(1), t.group(2)) else "n"
         leaves = bool(re.match(r"(?:exit|return)\b", text))
-        if (_SET_U.match(text) or re.match(r"(?:source|\.|eval)\s", text)) and op not in ("|", "|&", "&"):
+        if _SET_U.match(text) and op not in ("|", "|&", "&"):
             scope = True
         elif re.match(r"set\s+(?:-[a-zA-Z]+\s+)*\+(?:[a-zA-Z]*u|[a-zA-Z]*o\s+nounset)", text):
             scope = False
@@ -3177,7 +3177,7 @@ def _binds(name, command):
     """The command itself gives `name` a value, or stops unless it has one. A bare word that only equals the name
     (`mkdir -p out` for $out) is not that."""
     n = re.escape(name)
-    return re.search(r"(?<![\w$])" + n + r"\+?=|\$\{" + n + r"(?::?\?|:?=)"
+    return re.search(r"(?<![\w$])" + n + r"\+?=|\$\{" + n + r"(?::?\?|:?=(?!\}))"
                      r"|\b(?:for|select)\s+" + n + r"\b|\b(?:read|mapfile|readarray|getopts)\b[^;&|\n]*(?<![\w$])" + n + r"\b"
                      r"|\bprintf\s+-v\s+" + n + r"\b", command)
 
@@ -3213,17 +3213,17 @@ def _wipes(text):
       "this `rm -r` path starts with a variable that nothing in the command sets; if it is empty the path collapses "
       "(`rm -rf \"$DIR/\"` becomes `rm -rf /`, `rm -rf $DIR/*` becomes `rm -rf /*`)",
       "make an empty value fatal: rm -rf \"${DIR:?}/\" (the shell stops when DIR is unset or empty), or set the "
-      "variable in the same command",
+      "variable in the same command (`source`, `.` and `eval` do not count: what they set cannot be read)",
       "general: the unset-variable rm (the bug behind Steam's `rm -rf \"$STEAMROOT/\"*` in 2015)",
       block=['rm -rf "$BUILD_DIR/"', "rm -rf $STEAMROOT/*", 'rm -rf "${TARGET}/"*', "sudo rm -rf $PREFIX/usr",
              "rm -rf ~/$PROJECT", 'cd /srv && rm -fr "$APP"/*', "rm -r $A/$B", "bash -c 'rm -rf $OUT/*'",
-             'rm -rf "$out/"* && mkdir -p out', 'rm -rf "$OUT/"*; . ./build.env', 'set +u; rm -rf "$OUT/"*',
+             'rm -rf "$out/"* && mkdir -p out', 'rm -rf "$OUT/"*; . ./build.env', '. ./build.env && rm -rf "$OUT/"*', 'set +u; rm -rf "$OUT/"*',
              'echo "set -u"; rm -rf "$OUT/"*', '[ -z "$OUT" ] && echo empty; rm -rf "$OUT/"*'],
       allow=['docker exec app rm -rf "$BUILD_DIR/"', 'rm -rf "${BUILD_DIR:?}/"', 'BUILD_DIR=/tmp/b; rm -rf "$BUILD_DIR/"', 'for d in a b; do rm -rf "$d/"; done',
              'rm -rf "$HOME/.cache/x"', "rm -rf $DIR/node_modules", 'read -r target; rm -rf "$target/"',
              'rm -rf "$PWD/build"', 'rm -rf "$CI_WORKSPACE/"', "rm -f $LOG/*", 'rm -rf "build/$NAME/"',
              "echo 'rm -rf $DIR/'", 'export OUT=/tmp/o && rm -rf "$OUT/"*',
-             'set -euo pipefail; rm -rf "$OUT/"*', '. ./build.env && rm -rf "$OUT/"*', '[ -n "$OUT" ] && rm -rf "$OUT/"*',
+             'set -euo pipefail; rm -rf "$OUT/"*', '[ -n "$OUT" ] && rm -rf "$OUT/"*',
              '[ -z "$OUT" ] && exit 1; rm -rf "$OUT/"*'],
       host=True)
 def rm_empty_var(cmd, ctx):
@@ -3238,7 +3238,7 @@ def rm_empty_var(cmd, ctx):
             continue
         gone = _wipes(text)
         if gone:
-            return f"with ${names[0]} empty this is rm -r of {gone}"
+            return f"with ${names[0]} empty this is rm -r of {gone}; write ${{{names[0]}:?}} instead"
     return False
 
 

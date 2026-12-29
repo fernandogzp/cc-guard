@@ -162,6 +162,19 @@ class Review117(unittest.TestCase):
             'set -o nounset; rm -rf "$OUT/"*',
             'set -Eeuo pipefail; rm -rf "$OUT/"*',), cwd='')
 
+    def test_source_and_eval_set_nothing_the_guard_knows_of(self):
+        self.rows('rm-empty-var', (
+            'source .venv/bin/activate && rm -rf "$OUT/"*',
+            '. venv/bin/activate; rm -rf "$OUT/"*',
+            'source ~/.bashrc; rm -rf "$OUT/"*',
+            '. ~/.nvm/nvm.sh && rm -rf "$OUT/"*',
+            'eval "$(ssh-agent -s)"; rm -rf "$OUT/"*',
+            'source .env && rm -rf "$OUT/"*',
+            ': ${OUT:=}; rm -rf "$OUT/"*',), (
+            'source .env && rm -rf "${OUT:?}/"*',
+            ': ${OUT:=build}; rm -rf "$OUT/"*',
+            'source .env && OUT=dist && rm -rf "$OUT/"*',), cwd='')
+
     # -- end of Review117
 
 
