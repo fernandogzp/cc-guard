@@ -1615,8 +1615,8 @@ def _without_filter(c):
     fed = c.piped_from is not None or c.heredocs or any(op in ("<", "<<<") for op, _ in c.redirs)
     if not operands or c.name == "yq" and len(operands) == 1 and not fed:     # `yq .env` alone prints that file
         return a
-    if c.name == "yq" and exists(path_of(a[operands[0]], c)):
-        return a
+    if c.name == "yq" and (exists(path_of(a[operands[0]], c)) or len(operands) == 1 and "/" in a[operands[0]]):
+        return a                                      # it reads as a file: keep it
     return a[:operands[0]] + a[operands[0] + 1:]
 
 
@@ -1679,7 +1679,7 @@ def print_secrets(cmd, ctx):
         if n in ("jq", "yq"):
             cmd = copy.copy(cmd)
             cmd.argv = [cmd.argv[0], *_without_filter(cmd)]
-        for p in _positionals(cmd, with_value=("-n", "-e", "-f", "-c", "-s", "-d", "-k", "-t", "-F", "-v")):
+        for p in _positionals(cmd):                  # no option is taken to swallow a word: `cat -n KEY` prints KEY
             hit = secret(path_of(p, cmd))
             if hit:
                 return hit

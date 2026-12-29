@@ -175,6 +175,24 @@ class Review117(unittest.TestCase):
             ': ${OUT:=build}; rm -rf "$OUT/"*',
             'source .env && OUT=dist && rm -rf "$OUT/"*',), cwd='')
 
+    def test_an_option_without_a_value_takes_no_word(self):
+        self.rows('print-secrets', (
+            'cat -n ~/.ssh/id_rsa',
+            'cat -e ~/.ssh/id_rsa',
+            'less -s ~/.ssh/id_rsa',
+            'base64 -d ~/.ssh/id_rsa',
+            'yq -e ~/.ssh/id_rsa',
+            'yq -e .users ~/.ssh/id_rsa',
+            'yq -c .a ~/.ssh/id_rsa',
+            'yq -s .a ~/.ssh/id_rsa',
+            'yq -r -e .a ~/.ssh/id_rsa',
+            'yq e -e .a ~/.ssh/id_rsa',
+            'cat data.json | yq -e ~/.ssh/id_rsa',), (
+            'head -n 5 README.md',
+            'cut -d= -f1 .env',
+            'tail -c 100 build.log',
+            'sort -t. -k2 data.txt',), cwd='')
+
     # -- end of Review117
 
 
