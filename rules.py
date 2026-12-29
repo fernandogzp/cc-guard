@@ -3288,6 +3288,39 @@ def _git_discard(cmd):
     return None
 
 
+_COMMIT_VALUED = ("--message", "--file", "--author", "--date", "--template", "--fixup", "--squash", "--reuse-message",
+                  "--reedit-message", "--trailer", "--cleanup")
+_COMMIT_PARTIAL = ("--", "--dry-run", "--short", "--porcelain", "--long", "--only", "--include", "--patch", "--interactive",
+                   "--pathspec-from-file")
+
+
+def _whole_commit(rest):
+    """For the words after `git commit`: None when it may take only part of what is staged, or nothing at all (a path,
+    -o, -i, -p, --dry-run); else whether it has -a."""
+    i, every = 0, False
+    while i < len(rest):
+        a = rest[i]
+        if a.split("=", 1)[0] in _COMMIT_PARTIAL:
+            return None
+        if a.startswith("--"):
+            every = every or a == "--all"
+            i += 2 if a in _COMMIT_VALUED else 1
+            continue
+        if not a.startswith("-") or len(a) == 1:
+            return None                                # a path: a commit of those files only
+        for k, ch in enumerate(a[1:], 1):
+            if ch in "mFCct":
+                i += k == len(a) - 1                   # the value is the next word
+                break
+            if ch in "uS":
+                break                                  # the value is attached: -uno
+            if ch in "opi":
+                return None
+            every = every or ch == "a"
+        i += 1
+    return every
+
+
 def _git_saves(cmd):
     """-> (dir, what it covers) when this git command puts the work somewhere it can be got back: 0 tracked changes, 1
     untracked files too, 2 ignored files too (only `git stash -a` does that)."""
@@ -3301,8 +3334,7 @@ def _git_saves(cmd):
         covers = 2 if any(a == "--all" or re.fullmatch(r"-[a-zA-Z]*a[a-zA-Z]*", a) for a in args) else \
             1 if any(a == "--include-untracked" or re.fullmatch(r"-[a-zA-Z]*u[a-zA-Z]*", a) for a in args) else 0
         return None if partial else (d, covers)
-    if sub == "commit" and any(a == "--all" or (a.startswith("-") and not a.startswith("--") and "a" in a[1:])
-                               for a in rest):
+    if sub == "commit" and _whole_commit(rest):
         return d, 0                                   # commit -a takes every tracked change; a plain commit may not
     return None
 
@@ -3312,11 +3344,12 @@ def _git_stages(cmd):
     if cmd.name != "git":
         return None
     sub, rest, d, _ = _git(cmd)
-    if sub != "add" or any(not a.startswith("-") for a in rest):
-        return None
-    if "-A" in rest or "--all" in rest:
+    if sub != "add" or any(not re.fullmatch(r"-[Auvf]+|--all|--update|--verbose|--force", a) for a in rest):
+        return None                                   # a path, -n, -N or -p: not everything gets staged
+    letters = "".join(a[1:] for a in rest if not a.startswith("--"))
+    if "A" in letters or "--all" in rest:
         return d, "all"
-    return (d, "tracked") if "-u" in rest or "--update" in rest else None
+    return (d, "tracked") if "u" in letters or "--update" in rest else None
 
 
 def _lost_work(what, d, paths, kind, ctx):
@@ -3402,7 +3435,9 @@ def git_discard_work(cmds, ctx):
         s = _git_saves(c)
         if not s and c.name == "git":
             sub, rest, at, _ = _git(c)
-            if sub == "commit" and at in staged and "--" not in rest:
+            if sub in ("reset", "restore", "rm", "apply", "update-index", "read-tree", "stash"):
+                staged.pop(at, None)                  # something may have been taken back out of the index
+            if sub == "commit" and at in staged and _whole_commit(rest) is not None:
                 s = at, 1 if staged[at] == "all" else 0
         if s:
             saved[s[0]] = max(saved.get(s[0], 0), s[1])

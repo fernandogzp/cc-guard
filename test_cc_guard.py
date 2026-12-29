@@ -199,6 +199,26 @@ class Review117(unittest.TestCase):
             'curl -s http://x.example | python3 -m json.tool /dev/stdin out.sh',), (
             'curl -s http://x.example | python3 -m json.tool',), cwd='')
 
+    def test_a_partial_commit_or_an_unstage_is_no_full_save(self):
+        self.rows('git-discard-work', (
+            'git add -A && git reset HEAD new.txt && git commit -m wip && git clean -fd',
+            'git add -A && git restore --staged new.txt && git commit -m wip && git clean -fd',
+            'git add -A && git rm --cached new.txt && git commit -m wip && git clean -fd',
+            'git add -A && git commit app.py -m wip && git clean -fd',
+            'git add -A && git commit -m wip new.txt && git reset --hard',
+            'git add -A && git commit -m x -o app.py && git reset --hard',
+            'git add -u && git commit app.py -m x && git checkout -- .',
+            'git add -A && git commit --dry-run && git reset --hard',
+            'git add -A -n && git commit -m wip && git reset --hard',
+            'git add -A -N && git commit -m x && git clean -fd',
+            'git commit -a --dry-run && git reset --hard',
+            'git add -A && git reset && git add app.py && git commit -m x && git clean -fd',), (
+            'git add -A && git commit -qm wip && git reset --hard origin/main',
+            'git add --all && git commit -m x && git clean -fd',
+            'git commit -am wip && git reset --hard',
+            "git commit -qa -m 'a b' --no-edit && git reset --hard",
+            "git add -A && git commit --author 'a <b@c>' -uno -m wip && git reset --hard",), cwd='proj')
+
     # -- end of Review117
 
 
