@@ -4124,6 +4124,7 @@ def _command_words(words):
     return words[k:]
 
 
+@functools.lru_cache(maxsize=64)                # every echo of a long line asks about the same text
 def _group_hides(name, command):
     """Every echo / printf that names $name has its standard output taken away, by its own redirection or by that of a
     group it really stands in ({ }, ( ), a loop, if). Read from the parser's own tokens, so a redirection elsewhere on the
