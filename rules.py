@@ -3542,19 +3542,26 @@ PKILL_NARROWING = ("-P", "--parent", "-s", "--session", "-t", "--terminal", "-F"
       "kill the one process: find its PID (`pgrep -a <name>`, or by port: `lsof -ti:3000`) and `kill <pid>`",
       "general",
       block=["pkill node", "killall python3", "pkill -9 node", "sudo killall nginx", "pkill -u ubuntu", "kill -9 -1",
-             "killall -9 claude", "pkill '^node$'", "killall -u deploy", "pkill -KILL java"],
+             "killall -9 claude", "pkill '^node$'", "killall -u deploy", "pkill -KILL java", "killall -s KILL node",
+             "killall my-app node"],
       allow=["pkill my-dev-server", "kill 12345", "kill -9 12345", "killall -l", "pgrep -a node", "pkill -P 1234 node",
-             "pkill -n node", "kill -TERM 4242", "kill -0 4242", "echo pkill node"])
+             "pkill -n node", "kill -TERM 4242", "kill -0 4242", "echo pkill node", "killall -s KILL my-app"])
 def kill_by_name(cmd, ctx):
     n, args = cmd.name, cmd.args
     if n == "kill":
         return "-1" in args and any(a.startswith("-") and a != "-1" for a in args) or args == ["-1"]
     if n not in ("pkill", "killall"):
         return False
-    if any(a in ("-l", "--list", "-h", "--help", "-V", "--version") for a in args) or any(a in PKILL_NARROWING for a in args):
+    if any(a in ("-l", "--list", "--help", "-V", "--version") for a in args):
         return False
-    pos = _positionals(cmd, with_value=PKILL_VALUE_OPTS)
-    by_user = any(a in ("-u", "-U", "--euid", "--uid") for a in args)
+    # killall's letters are not pkill's: its -s is the signal
+    narrowing = PKILL_NARROWING if n == "pkill" else ("-i", "--interactive", "-o", "--older-than", "-y", "--younger-than")
+    if any(a in narrowing for a in args):
+        return False
+    pos = _positionals(cmd, with_value=PKILL_VALUE_OPTS if n == "pkill" else ("-s", "--signal", "-u", "--user", "-Z"))
+    if n == "killall":                                # every name given dies, not only the first
+        pos = sorted(pos, key=lambda p: p.strip("^$") not in BROAD_PROCESS_NAMES)
+    by_user = any(a in ("-u", "-U", "--euid", "--uid", "--user") for a in args)
     if not pos:
         return "every process of that user" if by_user else False
     name = pos[0].strip("^$")
