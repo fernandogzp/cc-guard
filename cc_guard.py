@@ -871,6 +871,8 @@ REMOTE_WRAPPERS = ("docker exec", "kubectl exec")
 KEYWORDS = {"if", "then", "else", "elif", "fi", "do", "done", "while", "until", "!", "{", "}", "time", "esac"}
 ASSIGN_RE = re.compile(r"^[A-Za-z_][A-Za-z0-9_]*=")
 VAR_RE = re.compile(r"\$\{([A-Za-z_][A-Za-z0-9_]*)\}|\$([A-Za-z_][A-Za-z0-9_]*)")
+#: `${X:?msg}` and `${X?msg}`: the value of X, or the shell stops
+GUARDED_RE = re.compile(r"\$\{([A-Za-z_][A-Za-z0-9_]*)(:?)\?[^{}`]*\}")
 
 
 USER_NAME = os.path.basename(HOME)
@@ -891,7 +893,11 @@ def expand(word: str, vars_: dict) -> str:
     def value(m):
         v = vars_.get(m.group(1) or m.group(2), m.group(0))
         return v if isinstance(v, str) else m.group(0)        # a loop variable (a list) is expanded by expand_words
-    return VAR_RE.sub(value, word)
+
+    def guarded(m):
+        v = vars_.get(m.group(1))
+        return v if isinstance(v, str) and (v or not m.group(2)) else m.group(0)     # unknown, or empty with `:?`
+    return VAR_RE.sub(value, GUARDED_RE.sub(guarded, word))
 
 
 class _SeqValues(list):

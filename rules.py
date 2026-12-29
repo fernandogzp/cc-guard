@@ -3768,6 +3768,9 @@ def _secret_var(name):
     return bool(set(parts) & _SECRET_WORDS) or any((a, b) in _SECRET_PAIRS for a, b in zip(parts, parts[1:]))
 
 
+#: `$X`, `${X}`, `${X:?w}`, `${X?w}`: forms that print the value
+_VALUE_OF = re.compile(r"\$(?:\{([A-Za-z_][A-Za-z0-9_]*)(?=\}|:?\?)|([A-Za-z_][A-Za-z0-9_]*))")
+
 PRINTS_STDIN = {"sort", "cat", "head", "tail", "less", "more", "tee", "uniq", "column", "nl"}
 
 
@@ -3798,7 +3801,7 @@ def print_secret_env(cmd, ctx):
         if consumed:
             return False                              # handed to another program (docker login --password-stdin), not shown
         for a in args:
-            for m in _PLAIN_VAR.finditer(a):
+            for m in _VALUE_OF.finditer(a):
                 name = m.group(1) or m.group(2)
                 if _secret_var(name):
                     return f"${name}"

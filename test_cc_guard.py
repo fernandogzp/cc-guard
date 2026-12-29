@@ -469,6 +469,12 @@ class Release117(unittest.TestCase):
             self.assertEqual(self.hit(c, "clean"), set(), c)
         self.assertEqual(self.hit("git checkout -b feature main", "proj"), set())
 
+    def test_a_guarded_variable_is_read_as_the_variable(self):
+        for c in ('rm -rf "${HOME:?}/.ssh"', 'rm -rf "${HOME?}/.ssh"', 'rm -rf "${HOME:?}/"', 'D=~/.ssh; rm -rf "${D:?}"'):
+            self.assertIn("protected-delete", self.hit(c), c)
+        self.assertIn("print-secret-env", self.hit('echo "${GITHUB_TOKEN:?}"'))
+        self.assertEqual(self.hit('rm -rf "${BUILD_DIR:?}/"'), set())
+
     # -- end of Release117
 
 
