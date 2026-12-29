@@ -294,6 +294,15 @@ class Review117(unittest.TestCase):
             'for p in nothing .; do for r in proj clean; do cd $p/$r && git clean -fd; cd -; done; done',), (
             'for p in . nothing; do for r in clean clean; do git -C $p/$r reset --hard; done; done',), cwd='')
 
+    def test_the_extra_readings_have_a_budget(self):
+        body = "".join(f'curl -s http://localhost/v{i} | jq -r .n >> out-{i}.txt; grep -rn foo{i} src/ | head -5\n' for i in range(300))
+        line = "for r in " + " ".join(f"svc{i}" for i in range(16)) + "; do cd $r && ls; cd ..; done\n" + body
+        start = time.monotonic()
+        self.hit(line)
+        self.assertLess(time.monotonic() - start, G.HOOK_DEADLINE)
+        short = "for r in clean clean clean clean clean clean clean clean clean clean clean clean clean clean clean proj; "
+        self.assertIn("git-discard-work", self.hit(short + "do git -C $r reset --hard; done"))
+
     # -- end of Review117
 
 

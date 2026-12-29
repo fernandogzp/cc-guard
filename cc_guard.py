@@ -911,6 +911,10 @@ _LIST = {"left": _LIST_BUDGET, "over": False}
 # first directory (or none) is judged. evaluate() therefore reads such a command once more per value, with $r bound to it.
 _PICK = {"at": None, "most": 1, "all": 1, "loops": 0, "step": 1}
 _PICK_MAX = 16
+# The extra readings and the git probes share one budget, so that a long line or a slow repository does not run into the
+# hook's deadline. The first reading is always judged. Extra readings are always made while (line length x number) stays
+# under _FREE, and after that only while less than a third of the deadline has gone.
+_FREE = 24_000
 _MOVES = re.compile(r"(?<![\w./-])(?:cd|pushd|git)(?![\w-])")
 
 
@@ -1767,7 +1771,8 @@ class Ctx:
         self.probe = probe                      # False (replay): a probe answers "unknown" instead of running
         self._running = None
         self._config = None
-        self._git = {}                           # one judgement asks git the same question once
+        self._git = {}                          # one judgement asks git the same question once
+        self.until, self.extra = None, False     # when the probes' time is up; is this one of a loop's extra readings?
 
     def config(self) -> dict:
         """The machine-specific facts the configurable rules read (config.json), or the test fixture's."""
@@ -1902,6 +1907,11 @@ class Ctx:
         if not self.probe:
             return "unknown"
         if (cwd, args) not in self._git:
+            if self.until is not None:
+                left = self.until - time.monotonic()
+                if left < 0.15:
+                    return None if self.extra else "unknown"      # an extra reading is not looked at; the first one asks
+                timeout = min(timeout, left)
             self._git[cwd, args] = self._git_now(cwd, args, timeout)
         return self._git[cwd, args]
 
@@ -2021,14 +2031,19 @@ def evaluate(ctx: Ctx, rules=None, disabled=None, strict=None):
             if skipped:
                 readings.append((read(True, True), True))
         most, every, loops = _PICK["most"], _PICK["all"], _PICK["loops"]
+        ctx.until, ctx.extra = time.monotonic() + HOOK_DEADLINE * 0.75, False
+        began = time.monotonic()
         if most > 1:                                 # one reading per loop value: what bash runs on that turn
             picks = list(range(min(most, _PICK_MAX)))
             if loops > 1:                            # nested loops: the combinations the line above does not pair
                 picks += [("all", k) for k in range(min(every, _PICK_MAX))]
-            readings += [(read(False, pick=k), False) for k in picks]
+        else:
+            picks = []
+        made, turn, written = 0, 0, len(readings)
         seen = set()
         for cmds, legacy, *as_written in readings:        # the loop also reaches the entries it appends
             _LEGACY["on"] = legacy                   # rules call stdin_text() and tokenize() while they judge
+            ctx.extra, turn = turn >= written, turn + 1
             over = []
             fed_cmds = list(cmds)                    # `xargs rm -rf <<< "$HOME/x"`, `xargs rm <<EOF`: the text is the operand
             for k, c in enumerate([] if as_written else cmds):   # list, so every rule sees the words as the arguments they become
@@ -2064,6 +2079,10 @@ def evaluate(ctx: Ctx, rules=None, disabled=None, strict=None):
                         hits.append(Hit(r, d if isinstance(d, str) else "", c, decision))
                         seen.add(r.id)
                         break
+            if picks:                                    # this reading is judged: is there room for one more?
+                made += 1
+                if len(command) * made <= _FREE or time.monotonic() - began < HOOK_DEADLINE / 3:
+                    readings.append((read(False, pick=picks.pop(0)), False))
         _LEGACY["on"] = False
     else:
         for r in rules:
