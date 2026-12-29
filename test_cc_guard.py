@@ -515,6 +515,13 @@ class Release117(unittest.TestCase):
         for c in ('{ echo "$GITHUB_TOKEN"; } | cat', "echo ${GITHUB_TOKEN} | cat", "(cd /tmp && ls) > x; echo $GITHUB_TOKEN"):
             self.assertIn("print-secret-env", self.hit(c), c)
 
+    def test_what_jq_and_yq_must_still_not_print(self):
+        for c in ("jq . .env", "jq -r .KEY .env", "jq -f prog.jq .env", "jq -rf prog.jq .env",
+                  "jq --from-file prog.jq .env", "jq -n --rawfile x .env '$x'", "jq --slurpfile x .env . a.json",
+                  "jq --arg k v . .env", "jq --indent 2 . .env", "jq -L lib . .env", "yq . .env", "yq eval . .env",
+                  "yq .env", "yq e .env", "cat a.json | jq . .env"):
+            self.assertIn("print-secrets", self.hit(c), c)
+
     # -- end of Release117
 
 
