@@ -901,6 +901,11 @@ class _SeqValues(list):
 _MANY_MAX = 64                          # values of a loop variable that stands as the program: one command each; more: opaque
 _LIST_BUDGET = 4096                     # words that long `for` lists may add to one command; past it the command is opaque
 _LIST = {"left": _LIST_BUDGET, "over": False}
+# `for r in a b; do git -C $r reset --hard; done`: a list bound to $r gives `git -C a b reset` and `cd a b`, so only the
+# first directory (or none) is judged. evaluate() therefore reads such a command once more per value, with $r bound to it.
+_PICK = {"at": None, "most": 1}
+_PICK_MAX = 16
+_MOVES = re.compile(r"(?<![\w./-])(?:cd|pushd|git)(?![\w-])")
 
 
 def expand_words(word: str, vars_: dict, limit: int = 32) -> list:
@@ -1421,6 +1426,10 @@ def parse(command: str, cwd: str, vars_=None, depth=0, bodies=None):
                 if vals:
                     seq = not cut and not _LEGACY["on"] and any(BRACE_OPEN in w and ".." in w for w in words[3:])
                     vars_[words[1]] = _SeqValues(vals) if seq else vals             # the body's "$d" then stands for every value
+                    if len(vals) > 1 and _MOVES.search(command):
+                        _PICK["most"] = max(_PICK["most"], len(vals))
+                        if _PICK["at"] is not None:
+                            vars_[words[1]] = vals[_PICK["at"] % len(vals)]
             words = []
         if words and words[0] == "case":
             in_case[0], in_case[1] = in_case[0] + 1, True
@@ -1746,6 +1755,7 @@ class Ctx:
         self.probe = probe                      # False (replay): a probe answers "unknown" instead of running
         self._running = None
         self._config = None
+        self._git = {}                           # one judgement asks git the same question once
 
     def config(self) -> dict:
         """The machine-specific facts the configurable rules read (config.json), or the test fixture's."""
@@ -1879,6 +1889,11 @@ class Ctx:
             return None if repo is None else list(repo.get(" ".join(args), []))
         if not self.probe:
             return "unknown"
+        if (cwd, args) not in self._git:
+            self._git[cwd, args] = self._git_now(cwd, args, timeout)
+        return self._git[cwd, args]
+
+    def _git_now(self, cwd, args, timeout):
         import subprocess
         # no optional locks (never write index.lock under the session), no fsmonitor hook from the repository's config
         argv = ["git", "--no-optional-locks", "-c", "core.fsmonitor=false", "-C", cwd, *args]
@@ -1957,8 +1972,9 @@ def evaluate(ctx: Ctx, rules=None, disabled=None, strict=None):
         command = _nonul(ctx.tool_input.get("command") or "")
         if command != (ctx.tool_input.get("command") or ""):
             ctx.tool_input = dict(ctx.tool_input, command=command)      # rules that read the raw text see what bash runs
-        def read(mask_off, legacy=False):
+        def read(mask_off, legacy=False, pick=None):
             _MASK["skipped"], _MASK["off"], _LEGACY["on"] = 0, mask_off, legacy
+            _PICK["at"] = pick
             try:
                 return parse(command, ctx.cwd)
             except Exception as e:                       # RecursionError on absurd nesting: unreadable is "ask", not a pass
@@ -1968,8 +1984,10 @@ def evaluate(ctx: Ctx, rules=None, disabled=None, strict=None):
                 return [Cmd(["__opaque__", f"the parser could not read it ({type(e).__name__})"], [], ctx.cwd, [], [])]
             finally:
                 _MASK["off"] = _LEGACY["on"] = False
+                _PICK["at"] = None
 
         _LEGACY["used"] = 0
+        _PICK["most"] = 1
         readings = [(read(False), False)]
         skipped = _MASK["skipped"]
         if skipped:
@@ -1981,6 +1999,9 @@ def evaluate(ctx: Ctx, rules=None, disabled=None, strict=None):
             readings.append((read(False, True), True))
             if skipped:
                 readings.append((read(True, True), True))
+        most = _PICK["most"]
+        if most > 1:                                 # one reading per loop value: what bash runs on that turn
+            readings += [(read(False, pick=k), False) for k in range(min(most, _PICK_MAX))]
         seen = set()
         for cmds, legacy, *as_written in readings:        # the loop also reaches the entries it appends
             _LEGACY["on"] = legacy                   # rules call stdin_text() and tokenize() while they judge

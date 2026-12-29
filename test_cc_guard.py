@@ -435,6 +435,28 @@ class Replay(Case):
         self.assertIn("== pkill-pgrep-f: 1 hit(s)", r.stdout)
 
 
+class Release117(unittest.TestCase):
+    """Judged in process against the rules' fixtures: ~/proj has uncommitted work, ~/clean has none."""
+
+    def hit(self, command, cwd=""):
+        import rules as R
+        ctx = G.Ctx(tool="Bash", tool_input={"command": command}, cwd=os.path.join(H, cwd) if cwd else H,
+                    fixtures=R.TEST_FIXTURES, session_id="t")
+        return {h.rule.id for h in G.evaluate(ctx, disabled=set(), strict=True)}
+
+    def test_each_loop_value_is_judged(self):
+        for c in ("for r in clean proj; do git -C $r reset --hard; done",
+                  "for r in ~/clean ~/proj; do cd $r && git reset --hard; done",
+                  "for r in clean proj; do (cd \"$r\" && git checkout -- .); done"):
+            self.assertIn("git-discard-work", self.hit(c), c)
+        self.assertIn("no-verify", self.hit("for r in clean proj; do git -C $r commit --no-verify -m x; done"))
+        self.assertIn("protected-delete", self.hit("for d in /tmp/x ~; do cd $d && rm -rf .ssh; done"))
+        self.assertEqual(self.hit("for r in clean clean; do git -C $r reset --hard; done"), set())
+        self.assertEqual(self.hit("for d in /tmp/x /tmp/y; do cd $d && rm -rf build; done"), set())
+
+    # -- end of Release117
+
+
 if __name__ == "__main__":
     unittest.main()
 
