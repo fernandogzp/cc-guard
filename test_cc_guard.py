@@ -508,6 +508,13 @@ class Release117(unittest.TestCase):
             self.assertEqual(self.hit(c, "proj"), set(), c)
         self.assertEqual(self.hit("git checkout -- $(git diff --name-only)", "clean"), set())
 
+    def test_output_of_a_whole_group(self):
+        for c in ('{ echo "TOKEN=$GITHUB_TOKEN"; echo "MODE=ci"; } > .env.local',
+                  '(echo "$GITHUB_TOKEN") | docker login ghcr.io -u me --password-stdin'):
+            self.assertNotIn("print-secret-env", self.hit(c), c)
+        for c in ('{ echo "$GITHUB_TOKEN"; } | cat', "echo ${GITHUB_TOKEN} | cat", "(cd /tmp && ls) > x; echo $GITHUB_TOKEN"):
+            self.assertIn("print-secret-env", self.hit(c), c)
+
     # -- end of Release117
 
 

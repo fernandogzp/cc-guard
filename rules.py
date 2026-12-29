@@ -3823,6 +3823,20 @@ _NOT_A_VALUE = ("_FILE", "_PATH", "_DIR", "_NAME", "_ID", "_TTL", "_EXPIRY", "_E
                 "_URL", "_URI", "_LIMIT", "_MAX", "_MIN", "_TIMEOUT", "_TYPE", "_PREFIX", "_ENABLED")
 
 
+#: `{ ...; } > f`, `( ... ) | prog`, `for ... done >> f`: the parser hands the redirection to the closing word, not to
+#: the echo inside
+_GROUP_OUT = re.compile(r"(?s)(?:^|[;&|\n])\s*(?:\{\s(.*?)[;\n]\s*\}|\(([^()]*)\)|(?:for|while|until)\b(.*?)\bdone\b)\s*"
+                        r"(?:>>?(?!\s*(?:&|/dev/(?:stdout|stderr|tty)))|\|(?!\|)(?!\s*(?:cat|head|tail|sort|tee|less|more|"
+                        r"nl|uniq|column)\b))")
+
+
+def _group_hides(name, command):
+    """Every `$name` of the command sits in a group whose output goes to a file or another program."""
+    wanted = re.compile(r"\$\{?" + re.escape(name) + r"(?![A-Za-z0-9_])")
+    inside = sum(len(wanted.findall("".join(g or "" for g in m.groups()))) for m in _GROUP_OUT.finditer(command[:20000]))
+    return inside > 0 and inside == len(wanted.findall(command))
+
+
 def _secret_var(name):
     """A variable whose NAME says it holds a secret: GITHUB_TOKEN, OPENAI_API_KEY, DB_PASSWORD — not TOKENIZERS_PARALLELISM,
     not AWS_ACCESS_KEY_ID, not SECRET_FILE."""
@@ -3868,7 +3882,7 @@ def print_secret_env(cmd, ctx):
         for a in args:
             for m in _VALUE_OF.finditer(a):
                 name = m.group(1) or m.group(2)
-                if _secret_var(name):
+                if _secret_var(name) and not _group_hides(name, _command_text(ctx)):
                     return f"${name}"
         return False
     if n == "printenv" and [a for a in args if not a.startswith("-")]:
