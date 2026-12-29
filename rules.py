@@ -3395,7 +3395,8 @@ def push_default_branch(cmd, ctx):
       "deleting .git removes the repository itself: every local branch, stash and commit that was never pushed",
       "if the goal is a clean checkout, clone again somewhere else; if the history really must go, a human confirms",
       "general",
-      block=["rm -rf .git", "cd ~/proj && rm -rf .git", "rm -rf ~/proj/.git", "sudo rm -fr .git", "rm -r ./.git/"],
+      block=["rm -rf .git", "cd ~/proj && rm -rf .git", "rm -rf ~/proj/.git", "sudo rm -fr .git", "rm -r ./.git/",
+             "rm -rf .git/*"],
       allow=['docker exec app rm -rf .git', 'git clone https://github.com/x/starter myapp && cd myapp && rm -rf .git && git init', "rm -rf /tmp/clone/.git", "rm -f .git/index.lock", "rm -rf .gitignore", "rm -rf .git/hooks/pre-commit.sample",
              "ls -la .git", "rm -rf .github"],
       host=True)
@@ -3404,7 +3405,10 @@ def delete_git_dir(cmd, ctx):
     if cmd.name != "rm" or not rec or re.search(r"\bgit\s+clone\b", _command_text(ctx)):
         return False                                  # a fresh clone turned into a new project loses nothing
     for p in paths:
-        if os.path.basename(os.path.normpath(p)) == ".git" and not _in_tmp(p) and not _made_temp(p, _command_text(ctx)):
+        at = os.path.normpath(p)
+        if os.path.basename(at) == "*":
+            at = os.path.dirname(at)                  # .git/* empties it
+        if os.path.basename(at) == ".git" and not _in_tmp(at) and not _made_temp(at, _command_text(ctx)):
             return p
     return False
 
@@ -3619,7 +3623,8 @@ def _sql_destroys(text):
              'sqlite3 ~/data/app.db "DELETE FROM users"', "psql <<'SQL'\nDROP TABLE orders;\nSQL",
              'echo "DROP SCHEMA public CASCADE" | psql mydb', "dropdb prod", "redis-cli FLUSHALL",
              'mongosh --eval "db.dropDatabase()"', 'psql -c "UPDATE users SET admin = true"', "psql -f ~/proj/drop.sql",
-             "mysql app < ~/proj/drop.sql", "cat <<EOF | psql\nTRUNCATE TABLE events;\nEOF"],
+             "mysql app < ~/proj/drop.sql", "cat <<EOF | psql\nTRUNCATE TABLE events;\nEOF",
+             "cat ~/proj/drop.sql | psql app", "psql -qf ~/proj/drop.sql"],
       allow=['mysql -e "SELECT TRUNCATE(1.234, 1)"', 'psql -c "COMMENT ON TABLE t IS \'do not truncate\'"', 'psql -c "UPDATE users SET name = \'a;b\' WHERE id = 1"', 'npx prisma migrate dev', 'python manage.py migrate', "docker exec -it db psql -c 'select 1'", 'psql -c "SELECT count(*) FROM users"', 'psql -c "DELETE FROM sessions WHERE expires < now()"',
              'sqlite3 /tmp/test.db "DROP TABLE t"', 'mysql -e "show tables"', 'grep -rn "DROP TABLE" migrations/',
              'psql -c "CREATE TABLE droplets (id int)"', "redis-cli GET key", "echo 'DROP TABLE x' > migration.sql",
@@ -3653,6 +3658,10 @@ def sql_destroy(cmd, ctx):
             files.append(args[i + 1])
         elif a.startswith("--file="):
             files.append(a.split("=", 1)[1])
+        elif n == "psql" and i + 1 < len(args) and re.fullmatch(r"-[a-zA-Z]+f", a):
+            files.append(args[i + 1])                 # -qf file (mysql's -f is --force)
+    if cmd.piped_from is not None and cmd.piped_from.name == "cat":
+        files += [a for a in cmd.piped_from.args if not a.startswith("-")]
     for f in files:
         texts.append(ctx.read_text(path_of(os.path.expanduser(f), cmd)))
     return _sql_destroys("\n".join(texts)) or False
