@@ -767,48 +767,96 @@ class Release117(unittest.TestCase):
 
 
 class MaybeAssigned(unittest.TestCase):
-    """`X=rm; false && X=du; $X -rf DIR` was read as du. Which programs may `$X` be, over all the readings?"""
+    """`X=rm; false && X=du; $X -rf DIR` was read as du. Which programs may `$X` be, over all the value readings?"""
 
     @staticmethod
     def programs(command, mark):
-        got, k, most = set(), None, 1
-        while k is None or k < most:
-            G._MAYBE["at"], G._MAYBE["most"] = k, 1
+        got, k, most = set(), 0, 1
+        while k < most:
+            G._MAYBE.update(at=k, most=1, turn=G._MAYBE["turn"] if k else {}, loop=0)
             try:
                 cmds = G.parse(command, "/tmp")
             finally:
                 G._MAYBE["at"] = None
-            most = max(most, G._MAYBE["most"])
+            most = max(most, G._MAYBE["most"], 2 if G._MAYBE["turn"] else 1)
             got |= {c.argv[0] for c in cmds if c.argv[1:] == [mark]}
-            k = 0 if k is None else k + 1
+            k += 1
         return "".join(sorted(got))
 
-    def test_values(self):
-        for command, want in (
-                ("X=b; $X out", "b"), ("false && X=b; $X out", "ab"), ("true || X=b; $X out", "ab"), ("t && X=b || X=c; $X out", "abc"),
-                ("t &&\nX=b; $X out", "ab"), ("X=b && t; $X out", "b"), ("X=b & $X out", "a"), ("t && X=b & $X out", "a"),
-                ("X=b | cat; $X out", "a"), ("ls | X=b; $X out", "a"), ("(X=b); $X out", "a"), ("t && (X=b); $X out", "a"), ("t && { X=b; }; $X out", "ab"),
-                ("if t; then X=b; fi; $X out", "ab"), ("if t; then X=b; else X=c; fi; $X out", "bc"), ("if t; then X=b; elif u; then X=c; fi; $X out", "abc"),
-                ("if X=b; then t; fi; $X out", "b"), ("if t; then if u; then X=b; fi; fi; $X out", "ab"), ("if t; then X=b; fi & $X out", "a"),
-                ("case $y in 1) X=b;; 2) X=c;; esac; $X out", "abc"), ("while t; do X=b; done; $X out", "ab"), ("ls | while read f; do X=b; done; $X out", "a"),
-                ("for i in 1 2; do X=b; done; $X out", "b"), ("for i in $L; do X=b; done; $X out", "ab"), ("t && for i in 1; do X=b; done; $X out", "ab"),
-                ("f() { X=b; }; $X out", "ab"), ("t && export X=b; $X out", "ab"), ("t && X=b; X=c; $X out", "c"), ("t && X=b; Y=$X; $Y out", "ab"),
-                ("t && X=a; $X out", "a"), ("if t; then X=b; fi; if t; then X=c; fi; $X out", "abc")):
+    def check(self, rows, mark):
+        for command, want in rows:
             with self.subTest(command):
-                self.assertEqual(self.programs("X=a; " + command, "out"), want)
+                self.assertEqual(self.programs("X=a; " + command, mark), want)
+
+    def test_lists(self):
+        self.check((("X=b; $X out", "b"), ("false && X=b; $X out", "ab"), ("true || X=b; $X out", "ab"), ("t && X=b || X=c; $X out", "abc"),
+                    ("t &&\nX=b; $X out", "ab"), ("X=b && t; $X out", "b"), ("t && export X=b; $X out", "ab"), ("t && X=b; X=c; $X out", "c"),
+                    ("t && X=b; Y=$X; $Y out", "ab"), ("t && X=a; $X out", "a"), ("t && X=b || $X out", "ab"), ("t || X=b && $X out", "ab"),
+                    ("t && X=b && (true); $X out", "ab"), ("X=b && (true); sleep 1 & $X out", "b"), ("X=b && ((n++)); sleep 1 & $X out", "b"),
+                    ("t && (echo); X=b; $X out", "b"), ("X=b && t && X=c; $X out", "bc")), "out")
+
+    def test_shells_of_their_own(self):
+        self.check((("X=b & $X out", "a"), ("t && X=b & $X out", "a"), ("X=b | cat; $X out", "a"), ("ls | X=b; $X out", "a"), ("(X=b); $X out", "a"),
+                    ("t && (X=b); $X out", "a"), ("if t; then X=b; fi & $X out", "a"), ("ls | while read f; do X=b; done; $X out", "a"),
+                    ("{ X=b; } | cat; $X out", "a"), ("if t; then (X=b); else X=c; fi; $X out", "ac"), ("if t; then X=b & else X=c; fi; $X out", "ac"),
+                    ("if t; then { X=b; } | cat; else X=c; fi; $X out", "ac"), ("(if t; then X=b; fi; $X in); $X out", "a")), "out")
+
+    def test_branches_and_loops(self):
+        self.check((("if t; then X=b; fi; $X out", "ab"), ("if t; then X=b; else X=c; fi; $X out", "bc"), ("if t; then X=b; elif u; then X=c; fi; $X out", "abc"),
+                    ("if X=b; then t; fi; $X out", "b"), ("if t; then if u; then X=b; fi; fi; $X out", "ab"), ("if t; then X=b; fi; if t; then X=c; fi; $X out", "abc"),
+                    ("if t; then :; elif X=b; f; then :; else $X out; fi", "b"), ("if t; then :; elif X=b; f; then :; fi; $X out", "ab"),
+                    ("case $y in 1) X=b;; 2) X=c;; esac; $X out", "abc"), ("case $y in 1) X=b;; *) X=c;; esac; $X out", "bc"), ("case $y in 1) X=b;; *) X=c; esac; $X out", "bc"),
+                    ("case $y in 1) X=b;; *) t;; esac; $X out", "ab"), ("case $y in 1) X=b ;& 2) $X out;; esac", "ab"), ("case $y in 1) X=b ;;& 2) $X out;; esac", "ab"),
+                    ("while t; do X=b; done; $X out", "ab"), ("while :; do X=b; break; done; $X out", "b"), ("until t; do X=b; done; $X out", "ab"),
+                    ("for i in 1 2; do X=b; done; $X out", "b"), ("for i in $L; do X=b; done; $X out", "ab"), ("t && for i in 1; do X=b; done; $X out", "ab"),
+                    ("{ X=b; }; $X out", "b"), ("t && { X=b; }; $X out", "ab"), ("f() { X=b; }; $X out", "ab"), ("function f { X=b; }; $X out", "ab"),
+                    ("function f() { X=b; }; $X out", "ab"), ("f() if t; then X=b; else X=c; fi; $X out", "abc"),
+                    ("t && if u; then X=b; else X=c; fi; $X out", "abc")), "out")
 
     def test_inside_the_branch_the_new_value_is_certain(self):
-        for command, want in (
-                ("t && X=b && $X in; $X out", "b"), ("if t; then X=b; $X in; fi", "b"), ("if t; then X=b; else $X in; fi", "a"),
-                ("case $y in 1) X=b;; 2) $X in;; esac", "a"), ("case $y in 1) X=b; $X in;; esac", "b"), ("while t; do X=b; $X in; done", "b"),
-                ("t && { X=b; $X in; }", "b"), ("t && X=b && ($X in)", "b")):
-            with self.subTest(command):
-                self.assertEqual(self.programs("X=a; " + command, "in"), want)
+        self.check((("t && X=b && $X in; $X out", "b"), ("if t; then X=b; $X in; fi", "b"), ("if t; then X=b; else $X in; fi", "a"),
+                    ("case $y in 1) X=b;; 2) $X in;; esac", "a"), ("case $y in 1) X=b; $X in;; esac", "b"), ("while t; do X=b; $X in; done", "b"), ("while t; do $X in; X=b; done", "ab"),
+                    ("for i in 1 2; do $X in; t && X=b; done", "ab"), ("for i in 1 2; do for j in 1 2; do $X in; X=b; done; X=c; done", "abc"),
+                    ("t && { X=b; $X in; }", "b"), ("t && X=b && ($X in)", "b"), ("(t && X=b; $X in)", "ab")), "in")
 
-    def test_the_old_reading_is_judged_too(self):
-        G._LEGACY["used"] = 0
-        G.parse("X=a; t && X=b; $X out", "/tmp")
-        self.assertTrue(G._LEGACY["used"])
+    def test_a_first_value_in_a_shell_of_its_own(self):
+        """No value is left after it: once an IndexError, and the whole line was refused."""
+        for c in ('for f in $L; do (N=$(basename $f); echo "$N"); done', "if [ -d b ]; then (cd b; V=1; make); fi", "if true; then p=1 & fi; wait",
+                  "{ V=1 | cat; }", "case $1 in a) (V=1);; esac", "fi; done; esac; }; )", "V=1; fi; V=2; done; V=3; esac", "case", "if", "f() {", "(((", "V=1; V=2 &&"):
+            for k in (0, 1, 7):
+                G._MAYBE["at"] = k
+                try:
+                    G.parse("V=0; " + c, "/tmp"), G.parse(c, "/tmp")
+                finally:
+                    G._MAYBE["at"] = None
+
+    def test_value_readings_only_come_on_top(self):
+        """The first readings are those without them, whatever they find, and one that fails is dropped."""
+        seen = []
+
+        class Spy:
+            id, tools, whole, host, decision = "spy", ("Bash",), True, False, "ask"
+
+            def fn(self, cmds, ctx):
+                seen.append([c.argv for c in cmds])
+
+        def readings(c):
+            seen.clear()
+            G.evaluate(G.Ctx(tool="Bash", tool_input={"command": c}, cwd="/tmp", session_id="t"), rules=[Spy()], disabled=set())
+            return [x[-1][0] for x in seen]
+        self.assertEqual(readings("X=a; t && X=b; $X out"), ["b", "a", "b"])
+        self.assertEqual(readings("X=a; X=b & $X out"), ["b", "a"])
+        self.assertEqual(readings("X=a; X=b; $X out"), ["b"])
+        self.assertEqual(sorted(set(readings("X=a; t && X=b; t && X=c; (cd /); $X out"))), ["a", "b", "c"])      # beside the old reading too
+        with unittest.mock.patch.object(G._Vars, "_put", side_effect=ValueError):
+            self.assertEqual(readings("X=a; t && X=b; $X out"), ["b"])
+
+    def test_many_values_are_read_in_time(self):
+        for c in ("".join(f"true && X=v{i}; " for i in range(1000)), "case $x in " + "".join(f"p{i}) X=v{i};; " for i in range(1000)) + "esac; $X y",
+                  "".join(f"true && X=v{i}; " for i in range(9)) + "ls -la /tmp/some/folder; " * 600):
+            t0 = time.process_time()
+            G.evaluate(G.Ctx(tool="Bash", tool_input={"command": "X=a; " + c}, cwd="/tmp", attended=True, fixtures={}), disabled=set(), strict=False)
+            self.assertLess(time.process_time() - t0, 2.5)
 
 
 if __name__ == "__main__":

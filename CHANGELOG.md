@@ -5,9 +5,11 @@
 ### Fixed
 
 - A variable was read as its last assignment, even one that may not run: `D=~/.ssh; [ -d /tmp/x ] && D=/tmp/x; rm -rf "$D"`
-  passed, and so did `X=rm; false && X=ls; $X -rf ~/.ssh`. After `&&`, `||`, a branch, a loop or a `{ }`, the line is now
-  also judged with each value the variable may still have, up to 8. An assignment in a pipeline or in the background no
-  longer counts.
+  passed, and so did `X=rm; false && X=ls; $X -rf ~/.ssh`. When a variable gets a second value, the line is now also judged
+  with each value it may still have after `&&`, `||`, a branch, a loop, a pipeline, `&` or `( )`, up to 8. These readings
+  come after the others and within the same time, so a line with very many values or commands may not get all of them.
+- What is still not looked at: two variables whose doubtful values only meet in one combination, values given by `read`,
+  `unset`, `printf -v`, `${X:=...}` or an array, and a `cd` that may not run.
 - A function defined right after a `case` pattern or a backtick is seen.
 
 ## 1.1.7

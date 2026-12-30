@@ -909,8 +909,11 @@ _LIST_BUDGET = 4096                     # words that long `for` lists may add to
 _LIST = {"left": _LIST_BUDGET, "over": False}
 # `for r in a b; do git -C $r reset --hard; done`: a list bound to $r gives `git -C a b reset` and `cd a b`, so only the
 # first directory (or none) is judged. evaluate() therefore reads such a command once more per value, with $r bound to it.
-#: One reading per value a variable may still have after assignments that may not run (`a && X=du`, `if …; then X=du; fi`).
-_MAYBE = {"at": None, "most": 1}
+#: Readings for the values a variable may still have after assignments that may not run (`a && X=du`, `if …; then X=du; fi`). They only
+#: come on top: every variable is first read as its last assignment, and a value reading that fails is dropped. "at": which value this
+#: reading takes (None: the last assignment); "again": some variable got a second value; "most", "differs": what a value reading found.
+#: "turn": what each loop of the line leaves in its variables for its next turn, by the loop's number ("loop" counts them).
+_MAYBE = {"at": None, "most": 1, "again": False, "differs": False, "turn": {}, "loop": 0}
 _MAYBE_MAX = 8
 _PICK = {"at": None, "most": 1, "all": 1, "loops": 0, "step": 1}
 _PICK_MAX = 16
@@ -921,107 +924,176 @@ _FREE = 24_000
 _MOVES = re.compile(r"(?<![\w./-])(?:cd|pushd|git)(?![\w-])")
 
 
+def _some(values):
+    """Distinct values, in order, at most _MAYBE_MAX: the first ones and the last."""
+    values = list(dict.fromkeys(values))
+    return values if len(values) <= _MAYBE_MAX else values[:_MAYBE_MAX - 1] + values[-1:]
+
+
 class _Vars:
-    """What the variables of one parse() may hold. An assignment that may not run (after `&&` or `||`, in a branch, a loop or a `{ }`) leaves
-    the old value possible; one in the background or in a pipeline never reaches this shell: `X=rm; false && X=du; $X -rf DIR`
-    was read as du. Inside its own branch or list the new value is certain. The dict given holds ONE value per name: the last one, or,
-    in a reading with _MAYBE["at"] = k, the k-th."""
+    """The variables of one parse(). Outside a value reading it only sets them. In one (_MAYBE["at"] = k) it follows which values each may
+    have: an assignment after `&&` or `||`, in a branch or in a loop leaves the old value possible after it, inside its own branch or list
+    the new one is certain, and in a pipeline, in the background or in `( )` it never reaches this shell. The dict then holds the k-th."""
 
     def __init__(self, vars_):
         self.vars, self.poss, self.frames, self.chains = vars_, {}, [], [self._chain()]
+        self.shells, self.fn = [], False                  # open `( )`: (frames, chains, values) outside; a function's body comes next
+        self.on = _MAYBE["at"] is not None and not _LEGACY["on"]
 
     @staticmethod
     def _chain():
-        return {"olds": {}, "alts": {}, "cond": set(), "op": None}
+        """One `a && b || c` list. held: what a variable had before an assignment that may not have run; after: an operator just came."""
+        return {"olds": {}, "held": {}, "op": None, "after": False}
 
     def _get(self, k):
-        if k in self.poss:
-            return self.poss[k]
-        v = self.vars.get(k)
-        return [v] if isinstance(v, str) else list(v)[:_MAYBE_MAX] if isinstance(v, list) else None      # None: not known
+        v = self.poss.get(k) or self.vars.get(k)
+        return [v] if isinstance(v, str) else list(v)[:_MAYBE_MAX] if v else []
 
     def _put(self, k, values):
-        """Several values may be left: the reading at hand takes one."""
-        if values is None:
+        values = _some(values)
+        if not values:                                 # it had no value that is known
             self.poss.pop(k, None)
             self.vars.pop(k, None)
             return
-        self.poss[k] = values = list(dict.fromkeys(values))
+        self.poss[k] = values
         if len(values) > 1:
-            _new()
-            _MAYBE["most"] = max(_MAYBE["most"], len(values))
-        at = _MAYBE["at"]
-        self.vars[k] = values[-1] if at is None else values[min(at, len(values) - 1)]
+            _MAYBE["differs"], _MAYBE["most"] = True, max(_MAYBE["most"], len(values))
+        self.vars[k] = values[min(_MAYBE["at"], len(values) - 1)]
+
+    def _undo(self, olds):
+        for k, old in olds.items():
+            for f in self.frames:
+                f["now"].discard(k)
+            if self._get(k) != old:
+                _MAYBE["differs"] = True
+                self._put(k, old)
+
+    def _maybe(self):
+        return self.fn or self.chains[-1]["op"] in ("&&", "||")
 
     def assign(self, k, v, piped=False):
-        if _LEGACY["on"]:
+        if not self.on:
+            _MAYBE["again"] = _MAYBE["again"] or self.vars.get(k, v) != v
             self.vars[k] = v
             return
         if piped:                                      # `X=du | cat`: a shell of its own
-            _new()
+            _MAYBE["differs"] = True
             return
         old, chain = self._get(k), self.chains[-1]
         if chain["op"] in ("&&", "||"):
-            chain["cond"].add(k)
-            if k in chain["olds"]:
-                chain["alts"].setdefault(k, []).extend(old or [])
-        for f in self.chains + [f for f in self.frames if f["live"]]:
-            f["olds"].setdefault(k, old)
-            if "now" in f:
-                f["now"].add(k)
+            chain["held"][k] = _some(chain["held"].get(k, []) + old)
+        for f in self._note(k, old):
+            f["cond" if f["stage"] else "now"].add(k)
         self._put(k, [v])
 
+    def _note(self, k, old):
+        """The variable is about to change: what it had, for every open list and construct of this shell."""
+        frames, chains = self.shells[-1][:2] if self.shells else (0, 0)
+        inside = [f for f in self.frames[frames:] if f["stage"] != "if"]      # the first condition runs, whatever comes after
+        for x in self.chains[chains:] + inside:
+            x["olds"].setdefault(k, old)
+        return inside
+
+    def _merge(self, chain):
+        for k, before in chain["held"].items():
+            self._put(k, before + self._get(k))
+
     def segment(self, op, empty):
-        """A command ended with `op`: the end of its `&&` / `||` list, unless that goes on."""
+        """A command ended with `op`."""
         chain = self.chains[-1]
-        if _LEGACY["on"] or empty and chain["op"] in ("&&", "||") and op not in ("&", None):
-            return                                     # `a &&` NEWLINE `b`
-        if op in ("&&", "||", "|", "|&", "("):
-            chain["op"] = op if op != "(" else chain["op"]
+        if not self.on or empty and chain["after"] and op not in ("&", None):
+            return                                     # `a &&` NEWLINE `b`; `a && (`
+        if op in ("&&", "||"):
+            if chain["op"] not in (None, op):          # `a && X=b || c`: c runs when X=b did not
+                self._merge(chain)
+            chain["op"], chain["after"] = op, True
+            return
+        chain["after"] = False
+        if op in ("|", "|&", "("):
             return
         if op == "&":
             self._undo(chain["olds"])
         else:
-            for k in chain["cond"]:
-                self._put(k, (chain["olds"].get(k) or []) + chain["alts"].get(k, []) + (self._get(k) or []))
+            self._merge(chain)
         self.chains[-1] = self._chain()
 
-    def _undo(self, olds):
-        for k, old in olds.items():
-            if self._get(k) != old:
-                _new()
-                self._put(k, old)
+    def open(self, kind, sure=False, piped=False):
+        """kind: "if", "do" (any loop), "case", "{". sure: it runs at least once."""
+        if self.on:
+            self.frames.append({"kind": kind, "sure": sure and not self._maybe(), "maybe": self._maybe(), "stage": "if" if kind in ("if", "do") else "", "piped": piped,
+                                "olds": {}, "base": {}, "alts": {}, "now": set(), "cond": set(), "runs": [], "all": False, "fresh": kind == "case",
+                                "loop": _MAYBE["loop"] if kind == "do" else None})
+            _MAYBE["loop"] += kind == "do"
+            self.chains.append(self._chain())
+            self.fn = False
 
-    def open(self, kind, cond=True, live=True, piped=False):
-        self.frames.append({"kind": kind, "cond": cond, "live": live, "piped": piped, "olds": {}, "alts": {}, "now": set(), "runs": [], "all": False})
-        self.chains.append(self._chain())
+    def _top(self, kind):
+        f = self.frames[-1] if self.on and len(self.frames) > (self.shells[-1][0] if self.shells else 0) else None
+        return f if f and f["kind"] == kind else None
 
-    def branch(self, kind, last=False):
-        """`else`, `elif`, `;;`: the next branch starts from what was there before the first one."""
-        f = self.frames[-1] if self.frames else None
-        if _LEGACY["on"] or not f or f["kind"] != kind:
-            return
-        self.chains[-1] = self._chain()
-        f["all"] = last
-        f["runs"].append(f["now"])
-        f["now"] = set()
-        for k in f["olds"]:
-            f["alts"].setdefault(k, []).extend(self._get(k) or [])
-        self._undo(f["olds"])
+    def body(self, kind):
+        """`then`, `do`: what the condition of an `elif` assigned stays for the branches after it."""
+        f = self._top(kind)
+        if f:
+            f["base"].update({k: self._get(k) for k in f["cond"]})
+            f["stage"], f["cond"] = "", set()
+            for k, values in _MAYBE["turn"].get(f["loop"], {}).items():
+                old = self._get(k)
+                self._note(k, old)
+                self._put(k, old + values)
+
+    def branch(self, kind, last=False, elif_=False, fall=False):
+        """`else`, `elif`, `;;`: the next branch starts from what was there before the first one. fall: `;&`, `;;&` may come from this one."""
+        f = self._top(kind)
+        if f:
+            self.chains[-1] = self._chain()
+            f["runs"].append(set(f["now"]))
+            f["all"], f["fresh"], f["stage"] = f["all"] or last, True, "elif" if elif_ else ""
+            for k, old in f["olds"].items():
+                here = self._get(k)
+                f["alts"][k] = _some(f["alts"].get(k, []) + here)
+                start = f["base"].get(k, old) + (here if fall else [])
+                if start != here:
+                    _MAYBE["differs"] = True
+                    self._put(k, start)
+            f["now"] = set()
+
+    def arm(self, words):
+        """The pattern of a `case` branch ended."""
+        f = self._top("case")
+        if f:
+            f["fresh"], f["all"] = False, f["all"] or words == ["*"]
 
     def shut(self, kind, op):
-        f = self.frames[-1] if self.frames else None
-        if _LEGACY["on"] or not f or f["kind"] != kind:
+        f = self._top(kind)
+        if not f:
             return
+        if kind == "do" and f["olds"]:
+            left = {k: self._get(k) for k in f["olds"] if self._get(k) not in ([], f["olds"][k])}
+            if left:
+                _MAYBE["turn"][f["loop"]] = left
         self.frames.pop()
         self.chains.pop()
+        self.chains[-1]["after"] = False
         if f["piped"] or op in ("&", "|", "|&"):       # a loop or a group in a pipeline or in the background: a shell of its own
             self._undo(f["olds"])
-        elif f["cond"]:
-            runs = f["runs"] + [f["now"]]
+        elif not f["sure"]:
+            done = kind == "case" and f["fresh"]       # `;;` before `esac`: no branch is open
+            runs = f["runs"] + ([] if done else [f["now"]])
             for k, old in f["olds"].items():
-                sure = f["all"] and all(k in run for run in runs)      # every branch gives it a value
-                self._put(k, ([] if sure else old or []) + f["alts"].get(k, []) + (self._get(k) or []))
+                every = f["all"] and not f["maybe"] and all(k in run for run in runs)      # each branch gives it a value
+                self._put(k, ([] if every else old) + f["alts"].get(k, []) + ([] if done else self._get(k)))
+
+    def enter(self):
+        if self.on:
+            self.shells.append((len(self.frames), len(self.chains), dict(self.poss)))
+            self.chains.append(self._chain())
+
+    def leave(self):
+        if self.on and self.shells:
+            frames, chains, self.poss = self.shells.pop()
+            del self.frames[frames:], self.chains[chains:]
+            self.chains[-1]["after"] = False
 
 
 def expand_words(word: str, vars_: dict, limit: int = 32) -> list:
@@ -1524,13 +1596,13 @@ def parse(command: str, cwd: str, vars_=None, depth=0, bodies=None):
                 in_case[0], in_case[1] = in_case[0] - 1, False
                 held.shut("case", op)
             elif word in ("if", "while", "until"):
-                held.open("if" if word == "if" else "do", live=False, piped=pipe_pending)     # its condition runs, whatever comes after
-            elif word in ("then", "do") and held.frames and held.frames[-1]["kind"] == ("if" if word == "then" else "do"):
-                held.frames[-1]["live"] = True
+                held.open("if" if word == "if" else "do", sure=word == "while" and words[skip + 1:] in ([":"], ["true"]), piped=pipe_pending)
+            elif word in ("then", "do"):
+                held.body("if" if word == "then" else "do")
             elif word in ("else", "elif"):
-                held.branch("if", last=word == "else")
+                held.branch("if", last=word == "else", elif_=word == "elif")
             elif word == "{":
-                held.open("{", piped=pipe_pending)
+                held.open("{", sure=True, piped=pipe_pending)
             elif word in ("fi", "done", "}"):
                 held.shut({"fi": "if", "done": "do"}.get(word, "{"), op)
             if words[skip] == "time":
@@ -1542,10 +1614,13 @@ def parse(command: str, cwd: str, vars_=None, depth=0, bodies=None):
         if words and words[0] == "function":           # `function f { body; }`: only the header goes, the body is code
             words = words[2:]
             while words and unbrace(words[0]) in KEYWORDS | {"()"}:
+                if unbrace(words[0]) == "{":
+                    held.fn = True                     # its body runs when it is called, if it is
+                    held.open("{")
                 words = words[1:]
         if words and words[0] in ("for", "select"):
             listed = words[3:] if words[2:3] == ["in"] else []
-            held.open("do", live=False, piped=pipe_pending, cond=not listed or any(ch in w for w in listed for ch in "$`*?[") or held.chains[-1]["op"] in ("&&", "||"))
+            held.open("do", sure=bool(listed) and not any(ch in w for w in listed for ch in "$`*?["), piped=pipe_pending)
             if len(words) >= 3 and words[2] == "in" and re.fullmatch(r"[A-Za-z_][A-Za-z0-9_]*", words[1]):
                 vals, cut = [x for w in words[3:] for x in expand_words(w, vars_)], False
                 if len(vals) > 32 and not _LEGACY["on"]:      # too many to substitute: keep the sequences literal
@@ -1699,19 +1774,22 @@ def parse(command: str, cwd: str, vars_=None, depth=0, bodies=None):
             else:
                 seg_redirs.append((val, target))
         else:
+            pattern = list(seg_words)
             close(val)
             if in_case[0] and val[:1] == ";" and val != ";":
                 in_case[1] = True                      # `;;` `;&` `;;&`: the next pattern
-                held.branch("case")
+                held.branch("case", fall=val != ";;")
             elif val in ("(", ")") and in_case[0] and in_case[1]:
                 in_case[1] = val == "("
+                if val == ")":
+                    held.arm(pattern)
             elif val == "(":
-                shells.append((cwd, dict(vars_), dict(held.poss)))
-                held.chains.append(held._chain())
+                shells.append((cwd, dict(vars_)))
+                held.enter()
             elif val == ")" and shells:
-                old_cwd, old_vars, held.poss = shells.pop()
-                if len(held.chains) > 1:
-                    held.chains.pop()
+                old_cwd, old_vars = shells.pop()
+                held.leave()
+                held.fn = k > 0 and toks[k - 1] == ("op", "(")      # `f()`: its body runs when it is called, if it is
                 if (old_cwd != cwd or old_vars != vars_) and _new():      # `(cd /tmp); rm -rf .ssh`: the rm runs where the line began
                     cwd = old_cwd
                     vars_.clear()
@@ -2131,10 +2209,9 @@ def evaluate(ctx: Ctx, rules=None, disabled=None, strict=None):
         command = _nonul(ctx.tool_input.get("command") or "")
         if command != (ctx.tool_input.get("command") or ""):
             ctx.tool_input = dict(ctx.tool_input, command=command)      # rules that read the raw text see what bash runs
-        def read(mask_off, legacy=False, pick=None, maybe=None):
+        def read(mask_off, legacy=False, pick=None):
             _MASK["skipped"], _MASK["off"], _LEGACY["on"] = 0, mask_off, legacy
             _PICK["at"], _PICK["step"] = pick, 1
-            _MAYBE["at"] = maybe
             try:
                 return parse(command, ctx.cwd)
             except Exception as e:                       # RecursionError on absurd nesting: unreadable is "ask", not a pass
@@ -2144,11 +2221,25 @@ def evaluate(ctx: Ctx, rules=None, disabled=None, strict=None):
                 return [Cmd(["__opaque__", f"the parser could not read it ({type(e).__name__})"], [], ctx.cwd, [], [])]
             finally:
                 _MASK["off"] = _LEGACY["on"] = False
-                _PICK["at"] = _MAYBE["at"] = None
+                _PICK["at"] = None
+
+        def value_reading(k):
+            """The line with the k-th value of every variable that may have several; None when that is no other reading, or it failed."""
+            _MASK["skipped"], _MASK["off"], _LEGACY["on"], _PICK["step"] = 0, False, False, 1      # not in the mode of the reading being judged
+            _MAYBE.update(at=k, most=1, differs=False, turn={} if k == 0 else _MAYBE["turn"], loop=0)
+            try:
+                cmds = parse(command, ctx.cwd)
+                return cmds if _MAYBE["differs"] else None
+            except Exception:                            # it only adds to the readings above, which are judged already
+                if strict:
+                    raise
+                return None
+            finally:
+                _MAYBE["at"] = None
 
         _LEGACY["used"] = 0
         _PICK["most"], _PICK["all"], _PICK["loops"] = 1, 1, 0
-        _MAYBE["most"] = 1
+        _MAYBE["again"] = False
         readings = [(read(False), False)]
         skipped = _MASK["skipped"]
         if skipped:
@@ -2160,8 +2251,6 @@ def evaluate(ctx: Ctx, rules=None, disabled=None, strict=None):
             readings.append((read(False, True), True))
             if skipped:
                 readings.append((read(True, True), True))
-        for k in range(min(_MAYBE["most"] - 1, _MAYBE_MAX)):      # an assignment that may not have run: the other values, one reading each
-            readings.append((read(False, maybe=k), False))
         most, every, loops = _PICK["most"], _PICK["all"], _PICK["loops"]
         ctx.until, ctx.extra = time.monotonic() + HOOK_DEADLINE * 0.75, False
         began = time.monotonic()
@@ -2171,6 +2260,8 @@ def evaluate(ctx: Ctx, rules=None, disabled=None, strict=None):
                 picks += [("all", k) for k in range(min(every, _PICK_MAX))]
         else:
             picks = []
+        if _MAYBE["again"]:
+            picks.append(("value", 0))                # last: they take no time from the readings above
         made, turn, written = 0, 0, len(readings)
         seen = set()
         for cmds, legacy, *as_written in readings:        # the loop also reaches the entries it appends
@@ -2213,8 +2304,18 @@ def evaluate(ctx: Ctx, rules=None, disabled=None, strict=None):
                         break
             if picks:                                    # this reading is judged: is there room for one more?
                 made += 1
-                if len(command) * made <= _FREE or time.monotonic() - began < HOOK_DEADLINE / 3:
-                    readings.append((read(False, pick=picks.pop(0)), False))
+                while picks and (len(command) * made <= _FREE or time.monotonic() - began < HOOK_DEADLINE / 3):
+                    pick = picks.pop(0)
+                    if not isinstance(pick, tuple) or pick[0] != "value":
+                        readings.append((read(False, pick=pick), False))
+                        break
+                    other = value_reading(pick[1])
+                    if pick[1] < 2:                      # the second one knows what a loop leaves for its next turn, and may find more
+                        most_ = min(max(_MAYBE["most"], 2 if _MAYBE["turn"] else 1), _MAYBE_MAX)
+                        picks = [("value", k) for k in range(pick[1] + 1, most_)]
+                    if other:
+                        readings.append((other, False))
+                        break
         _LEGACY["on"] = False
     else:
         for r in rules:
