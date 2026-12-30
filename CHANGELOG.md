@@ -1,5 +1,15 @@
 # Changelog
 
+## 1.1.8
+
+### Fixed
+
+- A variable was read as its last assignment, even one that may not run: `D=~/.ssh; [ -d /tmp/x ] && D=/tmp/x; rm -rf "$D"`
+  passed, and so did `X=rm; false && X=ls; $X -rf ~/.ssh`. After `&&`, `||`, a branch, a loop or a `{ }`, the line is now
+  also judged with each value the variable may still have, up to 8. An assignment in a pipeline or in the background no
+  longer counts.
+- A function defined right after a `case` pattern or a backtick is seen.
+
 ## 1.1.7
 
 ### Fixed

@@ -33,7 +33,7 @@ import stat
 import sys
 import time
 
-__version__ = "1.1.7"
+__version__ = "1.1.8"
 
 HOME = os.path.expanduser("~")
 STATE_DIR = os.environ.get("CC_GUARD_STATE", os.path.join(HOME, ".local", "state", "cc-guard"))
@@ -909,6 +909,9 @@ _LIST_BUDGET = 4096                     # words that long `for` lists may add to
 _LIST = {"left": _LIST_BUDGET, "over": False}
 # `for r in a b; do git -C $r reset --hard; done`: a list bound to $r gives `git -C a b reset` and `cd a b`, so only the
 # first directory (or none) is judged. evaluate() therefore reads such a command once more per value, with $r bound to it.
+#: One reading per value a variable may still have after assignments that may not run (`a && X=du`, `if …; then X=du; fi`).
+_MAYBE = {"at": None, "most": 1}
+_MAYBE_MAX = 8
 _PICK = {"at": None, "most": 1, "all": 1, "loops": 0, "step": 1}
 _PICK_MAX = 16
 # The extra readings and the git probes share one budget, so that a long line or a slow repository does not run into the
@@ -916,6 +919,109 @@ _PICK_MAX = 16
 # under _FREE, and after that only while less than a third of the deadline has gone.
 _FREE = 24_000
 _MOVES = re.compile(r"(?<![\w./-])(?:cd|pushd|git)(?![\w-])")
+
+
+class _Vars:
+    """What the variables of one parse() may hold. An assignment that may not run (after `&&` or `||`, in a branch, a loop or a `{ }`) leaves
+    the old value possible; one in the background or in a pipeline never reaches this shell: `X=rm; false && X=du; $X -rf DIR`
+    was read as du. Inside its own branch or list the new value is certain. The dict given holds ONE value per name: the last one, or,
+    in a reading with _MAYBE["at"] = k, the k-th."""
+
+    def __init__(self, vars_):
+        self.vars, self.poss, self.frames, self.chains = vars_, {}, [], [self._chain()]
+
+    @staticmethod
+    def _chain():
+        return {"olds": {}, "alts": {}, "cond": set(), "op": None}
+
+    def _get(self, k):
+        if k in self.poss:
+            return self.poss[k]
+        v = self.vars.get(k)
+        return [v] if isinstance(v, str) else list(v)[:_MAYBE_MAX] if isinstance(v, list) else None      # None: not known
+
+    def _put(self, k, values):
+        """Several values may be left: the reading at hand takes one."""
+        if values is None:
+            self.poss.pop(k, None)
+            self.vars.pop(k, None)
+            return
+        self.poss[k] = values = list(dict.fromkeys(values))
+        if len(values) > 1:
+            _new()
+            _MAYBE["most"] = max(_MAYBE["most"], len(values))
+        at = _MAYBE["at"]
+        self.vars[k] = values[-1] if at is None else values[min(at, len(values) - 1)]
+
+    def assign(self, k, v, piped=False):
+        if _LEGACY["on"]:
+            self.vars[k] = v
+            return
+        if piped:                                      # `X=du | cat`: a shell of its own
+            _new()
+            return
+        old, chain = self._get(k), self.chains[-1]
+        if chain["op"] in ("&&", "||"):
+            chain["cond"].add(k)
+            if k in chain["olds"]:
+                chain["alts"].setdefault(k, []).extend(old or [])
+        for f in self.chains + [f for f in self.frames if f["live"]]:
+            f["olds"].setdefault(k, old)
+            if "now" in f:
+                f["now"].add(k)
+        self._put(k, [v])
+
+    def segment(self, op, empty):
+        """A command ended with `op`: the end of its `&&` / `||` list, unless that goes on."""
+        chain = self.chains[-1]
+        if _LEGACY["on"] or empty and chain["op"] in ("&&", "||") and op not in ("&", None):
+            return                                     # `a &&` NEWLINE `b`
+        if op in ("&&", "||", "|", "|&", "("):
+            chain["op"] = op if op != "(" else chain["op"]
+            return
+        if op == "&":
+            self._undo(chain["olds"])
+        else:
+            for k in chain["cond"]:
+                self._put(k, (chain["olds"].get(k) or []) + chain["alts"].get(k, []) + (self._get(k) or []))
+        self.chains[-1] = self._chain()
+
+    def _undo(self, olds):
+        for k, old in olds.items():
+            if self._get(k) != old:
+                _new()
+                self._put(k, old)
+
+    def open(self, kind, cond=True, live=True, piped=False):
+        self.frames.append({"kind": kind, "cond": cond, "live": live, "piped": piped, "olds": {}, "alts": {}, "now": set(), "runs": [], "all": False})
+        self.chains.append(self._chain())
+
+    def branch(self, kind, last=False):
+        """`else`, `elif`, `;;`: the next branch starts from what was there before the first one."""
+        f = self.frames[-1] if self.frames else None
+        if _LEGACY["on"] or not f or f["kind"] != kind:
+            return
+        self.chains[-1] = self._chain()
+        f["all"] = last
+        f["runs"].append(f["now"])
+        f["now"] = set()
+        for k in f["olds"]:
+            f["alts"].setdefault(k, []).extend(self._get(k) or [])
+        self._undo(f["olds"])
+
+    def shut(self, kind, op):
+        f = self.frames[-1] if self.frames else None
+        if _LEGACY["on"] or not f or f["kind"] != kind:
+            return
+        self.frames.pop()
+        self.chains.pop()
+        if f["piped"] or op in ("&", "|", "|&"):       # a loop or a group in a pipeline or in the background: a shell of its own
+            self._undo(f["olds"])
+        elif f["cond"]:
+            runs = f["runs"] + [f["now"]]
+            for k, old in f["olds"].items():
+                sure = f["all"] and all(k in run for run in runs)      # every branch gives it a value
+                self._put(k, ([] if sure else old or []) + f["alts"].get(k, []) + (self._get(k) or []))
 
 
 def expand_words(word: str, vars_: dict, limit: int = 32) -> list:
@@ -1394,6 +1500,7 @@ def parse(command: str, cwd: str, vars_=None, depth=0, bodies=None):
     alts = []                                      # a loop with several programs: the commands beside prev_cmd whose output is piped on
     shells = []                                    # (cwd, variables) to go back to when a `( ... )` ends
     in_case = [0, False]                           # open `case` statements; a pattern is expected (its parentheses are no subshell)
+    held = _Vars(vars_)
 
     def close(op):
         nonlocal seg_words, seg_redirs, seg_heredocs, cwd, prev_cmd, pipe_pending, alts
@@ -1401,6 +1508,7 @@ def parse(command: str, cwd: str, vars_=None, depth=0, bodies=None):
             alts = []
         more = []
         words = seg_words
+        empty = not words and not seg_redirs
         redirs, heredocs = seg_redirs, seg_heredocs
         seg_words, seg_redirs, seg_heredocs = [], [], []
         this = None
@@ -1411,8 +1519,20 @@ def parse(command: str, cwd: str, vars_=None, depth=0, bodies=None):
                 continue
             if unbrace(words[skip]) not in KEYWORDS:
                 break
+            word = unbrace(words[skip])
             if words[skip] == "esac" and in_case[0]:
                 in_case[0], in_case[1] = in_case[0] - 1, False
+                held.shut("case", op)
+            elif word in ("if", "while", "until"):
+                held.open("if" if word == "if" else "do", live=False, piped=pipe_pending)     # its condition runs, whatever comes after
+            elif word in ("then", "do") and held.frames and held.frames[-1]["kind"] == ("if" if word == "then" else "do"):
+                held.frames[-1]["live"] = True
+            elif word in ("else", "elif"):
+                held.branch("if", last=word == "else")
+            elif word == "{":
+                held.open("{", piped=pipe_pending)
+            elif word in ("fi", "done", "}"):
+                held.shut({"fi": "if", "done": "do"}.get(word, "{"), op)
             if words[skip] == "time":
                 while skip + 1 < len(words) and words[skip + 1] in ("-p", "--") and _new():
                     skip += 1                           # `time -p cmd`, `time -- cmd`
@@ -1424,6 +1544,8 @@ def parse(command: str, cwd: str, vars_=None, depth=0, bodies=None):
             while words and unbrace(words[0]) in KEYWORDS | {"()"}:
                 words = words[1:]
         if words and words[0] in ("for", "select"):
+            listed = words[3:] if words[2:3] == ["in"] else []
+            held.open("do", live=False, piped=pipe_pending, cond=not listed or any(ch in w for w in listed for ch in "$`*?[") or held.chains[-1]["op"] in ("&&", "||"))
             if len(words) >= 3 and words[2] == "in" and re.fullmatch(r"[A-Za-z_][A-Za-z0-9_]*", words[1]):
                 vals, cut = [x for w in words[3:] for x in expand_words(w, vars_)], False
                 if len(vals) > 32 and not _LEGACY["on"]:      # too many to substitute: keep the sequences literal
@@ -1449,11 +1571,12 @@ def parse(command: str, cwd: str, vars_=None, depth=0, bodies=None):
             words = []
         if words and words[0] == "case":
             in_case[0], in_case[1] = in_case[0] + 1, True
+            held.open("case", piped=pipe_pending)
             words = []
         if words and all(ASSIGN_RE.match(w) for w in words):
             for w in words:
                 k, v = w.split("=", 1)
-                vars_[k] = expand(unbrace(v), vars_)
+                held.assign(k, expand(unbrace(v), vars_), pipe_pending or op in ("|", "|&"))
             words = []
         lists = [(w, expand_words(w, vars_)) for w in words]
         for w, got in lists:                           # `for p in ls rm; do /bin/$p -rf d; done`: unwrap() finds this list where the program
@@ -1471,7 +1594,7 @@ def parse(command: str, cwd: str, vars_=None, depth=0, bodies=None):
             for w in core[1:]:                         # export D=~/x: later words may use $D
                 if ASSIGN_RE.match(w):
                     k, v = w.split("=", 1)
-                    vars_[k] = expand(v, vars_)
+                    held.assign(k, expand(v, vars_), pipe_pending or op in ("|", "|&"))
         if core and core[0] == "popd" and _new():      # back to where the last pushd of this command was; none known: cwd stays
             rest = [w for w in core[1:] if w != "--"]
             if dirstack and rest in ([], ["-n"]):
@@ -1558,6 +1681,7 @@ def parse(command: str, cwd: str, vars_=None, depth=0, bodies=None):
             prev_cmd.piped_opaque = True              # its output goes into code that is not the next parsed stage
         prev_cmd = this
         pipe_pending = op in ("|", "|&")
+        held.segment(op, empty)
 
     k = 0
     while k < len(toks):
@@ -1578,12 +1702,16 @@ def parse(command: str, cwd: str, vars_=None, depth=0, bodies=None):
             close(val)
             if in_case[0] and val[:1] == ";" and val != ";":
                 in_case[1] = True                      # `;;` `;&` `;;&`: the next pattern
+                held.branch("case")
             elif val in ("(", ")") and in_case[0] and in_case[1]:
                 in_case[1] = val == "("
             elif val == "(":
-                shells.append((cwd, dict(vars_)))
+                shells.append((cwd, dict(vars_), dict(held.poss)))
+                held.chains.append(held._chain())
             elif val == ")" and shells:
-                old_cwd, old_vars = shells.pop()
+                old_cwd, old_vars, held.poss = shells.pop()
+                if len(held.chains) > 1:
+                    held.chains.pop()
                 if (old_cwd != cwd or old_vars != vars_) and _new():      # `(cd /tmp); rm -rf .ssh`: the rm runs where the line began
                     cwd = old_cwd
                     vars_.clear()
@@ -2003,9 +2131,10 @@ def evaluate(ctx: Ctx, rules=None, disabled=None, strict=None):
         command = _nonul(ctx.tool_input.get("command") or "")
         if command != (ctx.tool_input.get("command") or ""):
             ctx.tool_input = dict(ctx.tool_input, command=command)      # rules that read the raw text see what bash runs
-        def read(mask_off, legacy=False, pick=None):
+        def read(mask_off, legacy=False, pick=None, maybe=None):
             _MASK["skipped"], _MASK["off"], _LEGACY["on"] = 0, mask_off, legacy
             _PICK["at"], _PICK["step"] = pick, 1
+            _MAYBE["at"] = maybe
             try:
                 return parse(command, ctx.cwd)
             except Exception as e:                       # RecursionError on absurd nesting: unreadable is "ask", not a pass
@@ -2015,10 +2144,11 @@ def evaluate(ctx: Ctx, rules=None, disabled=None, strict=None):
                 return [Cmd(["__opaque__", f"the parser could not read it ({type(e).__name__})"], [], ctx.cwd, [], [])]
             finally:
                 _MASK["off"] = _LEGACY["on"] = False
-                _PICK["at"] = None
+                _PICK["at"] = _MAYBE["at"] = None
 
         _LEGACY["used"] = 0
         _PICK["most"], _PICK["all"], _PICK["loops"] = 1, 1, 0
+        _MAYBE["most"] = 1
         readings = [(read(False), False)]
         skipped = _MASK["skipped"]
         if skipped:
@@ -2030,6 +2160,8 @@ def evaluate(ctx: Ctx, rules=None, disabled=None, strict=None):
             readings.append((read(False, True), True))
             if skipped:
                 readings.append((read(True, True), True))
+        for k in range(min(_MAYBE["most"] - 1, _MAYBE_MAX)):      # an assignment that may not have run: the other values, one reading each
+            readings.append((read(False, maybe=k), False))
         most, every, loops = _PICK["most"], _PICK["all"], _PICK["loops"]
         ctx.until, ctx.extra = time.monotonic() + HOOK_DEADLINE * 0.75, False
         began = time.monotonic()

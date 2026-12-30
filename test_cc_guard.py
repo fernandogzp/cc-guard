@@ -766,6 +766,51 @@ class Release117(unittest.TestCase):
     # -- end of Release117
 
 
+class MaybeAssigned(unittest.TestCase):
+    """`X=rm; false && X=du; $X -rf DIR` was read as du. Which programs may `$X` be, over all the readings?"""
+
+    @staticmethod
+    def programs(command, mark):
+        got, k, most = set(), None, 1
+        while k is None or k < most:
+            G._MAYBE["at"], G._MAYBE["most"] = k, 1
+            try:
+                cmds = G.parse(command, "/tmp")
+            finally:
+                G._MAYBE["at"] = None
+            most = max(most, G._MAYBE["most"])
+            got |= {c.argv[0] for c in cmds if c.argv[1:] == [mark]}
+            k = 0 if k is None else k + 1
+        return "".join(sorted(got))
+
+    def test_values(self):
+        for command, want in (
+                ("X=b; $X out", "b"), ("false && X=b; $X out", "ab"), ("true || X=b; $X out", "ab"), ("t && X=b || X=c; $X out", "abc"),
+                ("t &&\nX=b; $X out", "ab"), ("X=b && t; $X out", "b"), ("X=b & $X out", "a"), ("t && X=b & $X out", "a"),
+                ("X=b | cat; $X out", "a"), ("ls | X=b; $X out", "a"), ("(X=b); $X out", "a"), ("t && (X=b); $X out", "a"), ("t && { X=b; }; $X out", "ab"),
+                ("if t; then X=b; fi; $X out", "ab"), ("if t; then X=b; else X=c; fi; $X out", "bc"), ("if t; then X=b; elif u; then X=c; fi; $X out", "abc"),
+                ("if X=b; then t; fi; $X out", "b"), ("if t; then if u; then X=b; fi; fi; $X out", "ab"), ("if t; then X=b; fi & $X out", "a"),
+                ("case $y in 1) X=b;; 2) X=c;; esac; $X out", "abc"), ("while t; do X=b; done; $X out", "ab"), ("ls | while read f; do X=b; done; $X out", "a"),
+                ("for i in 1 2; do X=b; done; $X out", "b"), ("for i in $L; do X=b; done; $X out", "ab"), ("t && for i in 1; do X=b; done; $X out", "ab"),
+                ("f() { X=b; }; $X out", "ab"), ("t && export X=b; $X out", "ab"), ("t && X=b; X=c; $X out", "c"), ("t && X=b; Y=$X; $Y out", "ab"),
+                ("t && X=a; $X out", "a"), ("if t; then X=b; fi; if t; then X=c; fi; $X out", "abc")):
+            with self.subTest(command):
+                self.assertEqual(self.programs("X=a; " + command, "out"), want)
+
+    def test_inside_the_branch_the_new_value_is_certain(self):
+        for command, want in (
+                ("t && X=b && $X in; $X out", "b"), ("if t; then X=b; $X in; fi", "b"), ("if t; then X=b; else $X in; fi", "a"),
+                ("case $y in 1) X=b;; 2) $X in;; esac", "a"), ("case $y in 1) X=b; $X in;; esac", "b"), ("while t; do X=b; $X in; done", "b"),
+                ("t && { X=b; $X in; }", "b"), ("t && X=b && ($X in)", "b")):
+            with self.subTest(command):
+                self.assertEqual(self.programs("X=a; " + command, "in"), want)
+
+    def test_the_old_reading_is_judged_too(self):
+        G._LEGACY["used"] = 0
+        G.parse("X=a; t && X=b; $X out", "/tmp")
+        self.assertTrue(G._LEGACY["used"])
+
+
 if __name__ == "__main__":
     unittest.main()
 
