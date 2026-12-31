@@ -9,7 +9,10 @@
   with each value it may still have after `&&`, `||`, a branch, a loop, a pipeline, `&` or `( )`, up to 8. These readings
   come after the others and within the same time, so a line with very many values or commands may not get all of them.
 - What is still not looked at: two variables whose doubtful values only meet in one combination, values given by `read`,
-  `unset`, `printf -v`, `${X:=...}` or an array, and a `cd` that may not run.
+  `unset`, `printf -v`, `eval`, `${X:=...}` or an array, an assignment skipped by `break`, and a `cd` that may not run.
+- A false alarm this brings: a value that can no longer be there because its branch ends in `exit` or `return`, or because
+  a function has replaced it, is judged too. `D=; case $1 in a) D=/tmp/a;; *) exit 1;; esac; rm -rf "$D"/*` is refused;
+  `rm -rf "${D:?}"/*` passes.
 - A function defined right after a `case` pattern or a backtick is seen.
 
 ## 1.1.7
